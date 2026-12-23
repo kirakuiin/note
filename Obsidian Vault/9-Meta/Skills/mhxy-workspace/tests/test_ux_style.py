@@ -56,7 +56,7 @@ def setup(project, monkeypatch):  # noqa: F811
     red = control("Button", "Get", 30, 50, 80, 23, Filename="a/yellow_btn_红按钮.tcp", Text="领取", Color=0xFFFFFF, Font="华康圆体14")
     cell = control("Panel", "ITEM", 0, 0, 50, 50, children=[control("Image", "Bg", 0, 0, 50, 50, Filename="b/blue_frame_物品框.tcp")])
     controls = {"button": red, "list": control("ScrollPanel", "List", 50, 100, 120, 60, ItemWidth=50, ItemHeight=50, Gap=10, children=[cell]),
-                "note": control("RichLabel", "Note", 30, 20, 60, 14, Text="#c732900说明文字", Font="华康圆体14"),
+                "note": control("RichLabel", "Note", 30, 20, 60, 14, Text="#c732900说明文字#l", Font="华康圆体14"),
                 "level": control("RichLabel", "Level", 130, 20, 40, 14, Text="#c732900175级", Font="华康圆体14")}
     pairs, decisions = [{"board": board["id"], "prefab": "Shop_UI"}], {}
 
@@ -113,6 +113,20 @@ def test_state_overrides_count_as_valid(setup, capsys):
     inner = control("Panel", "Box", 0, 0, 120, 100, children=[button], Status3={"Done": {"Button|Get": wanted}})
     controls["button"] = inner
     assert run() == 0 and result(capsys)["open"] == 0
+
+
+def test_named_status_replaces_position(setup, capsys):
+    """代码打开时切到某个状态：配了 status 就按那个状态的位置比，状态名写错要提示。"""
+    controls, pairs, _, run, _, _ = setup
+    button = controls["button"]
+    right = {"X": button["X"], "Width": button["Width"]}
+    button.update(X=200, Width=60)
+    controls["button"] = control("Panel", "Box", 0, 0, 120, 100, children=[button], Status3={"look": {"Button|Get": right}})
+    assert run() == 0 and result(capsys)["open"] > 0
+    pairs[0]["status"] = ["look"]
+    assert run() == 0 and result(capsys)["open"] == 0
+    pairs[0]["status"] = ["lok"]
+    assert run() == 0 and any("lok" in w for w in result(capsys)["warnings"])
 
 
 def test_embedded_panel_is_located_by_content(setup, capsys):

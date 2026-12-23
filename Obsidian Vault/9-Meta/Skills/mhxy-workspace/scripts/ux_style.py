@@ -6,7 +6,7 @@
 稿子原图只在缺少时请求一次 Figma 并缓存；取不到图或解不了 TCP 时退回比名字，判断不了的才标“要看图”。
 
 配置 `<项目>/.mhxy-workspace/figma/<文件 key>/样式-<页>.json`：
-  {"pairs": [{"board": "画板 id", "prefab": "文件名或绝对路径", "frame": "可选：稿子窗口节点 id"}],
+  {"pairs": [{"board": "画板 id", "prefab": "文件名或绝对路径", "frame": "可选：稿子窗口节点 id", "status": ["可选：代码打开界面时切到的状态名"]}],
    "decisions": {"差异编号": {"result": "不是问题|待确认", "note": "原因"}}}
 退出码：0 跑完（不代表没有差异）；1 失败。
 """
@@ -140,18 +140,23 @@ def label(control):
     """返回 (去掉颜色码的文字, 颜色)。富文本的颜色写在 #cRRGGBB 里。"""
     raw = str(control.get("PreText") or "") + str(control.get("Text") or control.get("Title") or "")
     codes = [c.upper() for c in re.findall(r"#c([0-9a-fA-F]{6})", raw)]
-    plain = re.sub(r"#c[0-9a-fA-F]{6}|#[rnb]", "", raw)
+    plain = re.sub(r"#c[0-9a-fA-F]{6}|#[rnbl]", "", raw)  # #l 恢复正文颜色，和 #n 一样不显示
     plain_colors = [control.get("Color")] + ([control.get("ColorCheck")] if control.get("Type") == "GroupButton" else [])
     return plain.strip(), list(dict.fromkeys("#" + c for c in codes)) or [c for c in map(number_color, plain_colors) if c]
 
 
-def prefab_items(path, warnings):
-    """展开整棵控件树（含引用的面板）。variants 是默认值加上各个状态下的取值。"""
-    items = []
+def prefab_items(path, warnings, status=()):
+    """展开整棵控件树（含引用的面板）。labels、files 含各个状态下的取值，位置用默认值。
 
-    def visit(control, where, x, y, pitches, states, hidden, files, folder):
+    status 给出状态名时，有这个状态的控件组只按它取值，位置和显隐也一起换。
+    """
+    items, used = [], set()
+
+    def visit(control, where, x, y, pitches, states, hidden, files, folder, forced=None):
         name = control.get("Name", "")
         kind = control.get("Type", "")
+        forced = dict(forced or {})
+        control = {**control, **forced.get((kind, name), {})}
         x, y = x + (control.get("X") or 0), y + (control.get("Y") or 0)
         own = [control] + [{**control, **s} for s in states.get((kind, name), [])]
         hidden = hidden or all(v.get("Hided") for v in own)
@@ -166,16 +171,23 @@ def prefab_items(path, warnings):
             items.extend({**whole, "path": f"{where}[{k}]", "rect": (x + box[0], y + box[1], box[2], box[3]), "labels": [(name, colors)]}
                          for k, (name, box) in enumerate(tabs(control)))
         states = dict(states)
-        for state in (control.get("Status3") or {}).values():
+        known = control.get("Status3") or {}
+        chosen = [s for s in status if s in known]
+        used.update(chosen)
+        for state in [known[s] for s in chosen] or known.values():
             for key, value in state.items():
                 if isinstance(value, dict) and "|" in key:
-                    states.setdefault(tuple(key.split("->")[-1].split("|", 1)), []).append(value)
+                    target = tuple(key.split("->")[-1].split("|", 1))
+                    if chosen:
+                        forced[target] = {**forced.get(target, {}), **value}
+                    else:
+                        states.setdefault(target, []).append(value)
         if kind.startswith("ScrollPanel"):
             gap = control.get("Gap") if isinstance(control.get("Gap"), (int, float)) else 0
             pitches = pitches + [((control.get("ItemWidth") or 0) + gap, (control.get("ItemHeight") or 0) + gap)]
         for child in control.get("ObjList") or []:
             if isinstance(control.get(child + "Map"), dict):
-                visit(control[child + "Map"], f"{where}/{child}", x, y, pitches, states, hidden, files, folder)
+                visit(control[child + "Map"], f"{where}/{child}", x, y, pitches, states, hidden, files, folder, forced)
         if kind == "RefPanel" and control.get("UIName"):
             target = folder / Path(control["UIName"]).name
             if target in files:
@@ -186,6 +198,8 @@ def prefab_items(path, warnings):
             visit({**load_prefab(target), "X": 0, "Y": 0}, f"{where}→{target.stem}", x, y, pitches, {}, hidden, files + [target], folder)
     root = load_prefab(path)
     visit({**root, "X": 0, "Y": 0}, path.stem, 0, 0, [], {}, False, [path], path.parent)
+    if set(status) - used:
+        warnings.append(f"{path.name} 里没有状态：{'、'.join(sorted(set(status) - used))}")
     return root, items
 
 
@@ -654,7 +668,7 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
         if pair.get("board") not in nodes:
             raise ux.UxError(f"{page} 页没有画板 {pair.get('board')}")
         board, path = nodes[pair["board"]], find_prefab(pair["prefab"], root, page)
-        top, controls = prefab_items(path, warnings)
+        top, controls = prefab_items(path, warnings, pair.get("status", ()))
         window, draft, score = find_window(board, top, controls, components, pair.get("frame"))
         if window is None or not (score or pair.get("frame")):
             warnings.append(f"{path.name}（{top.get('Width')}×{top.get('Height')}）：画板里没找到对得上的窗口。确认画板对不对，或用 frame 指定节点，"
