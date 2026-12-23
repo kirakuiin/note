@@ -1,0 +1,22 @@
+[package]
+name = "showcase"
+version = "0.1.0"
+edition = "2021"
+description = "表现报告工具：录游戏窗口、剪辑录像、生成带视频的单页 HTML"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
