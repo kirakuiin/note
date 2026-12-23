@@ -21,8 +21,11 @@ import client_registry  # noqa: E402
 SKILL = Path(__file__).resolve().parents[1]
 TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
 KINDS = ("investigate", "review", "test")
-MODEL = "gemini-4-argon"
+MODEL = "gemini-4-neon"
 EFFORT = "high"
+# 按任务类型的默认模型和推理强度：review 用 gpt-6.3-astra medium（用户 2026-12-17 指定）；
+# investigate、test 用 MODEL + EFFORT（用户 2026-12-22 指定统一用 neon）。
+KIND_DEFAULTS = {"review": ("gpt-6.3-astra", "medium")}
 IDLE_SECONDS = 600
 START_SECONDS = 10
 RELEASE_GRACE = 5  # release 等待监控、CLI 进程退出的秒数；正常结束时监控写完终态后很快退出。
@@ -267,26 +270,29 @@ def user_config():
     return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def pick_model(model, effort, config, previous=None):
-    """确定模型和推理强度：显式指定优先，review 续接沿用上一轮，否则用默认值。
+def pick_model(model, effort, config, previous=None, kind=None):
+    """确定模型和推理强度：显式指定优先，review 续接沿用上一轮，否则用该任务类型的默认值。
 
     用户配置了 model_catalog_json 时按目录校验：模型必须在目录中，推理强度必须是该模型支持的档位；
     未指定强度时用默认强度，该模型不支持则用目录给的默认档位。
     """
     previous = previous or {}
-    model = model or previous.get("model") or MODEL
+    kind_model, kind_effort = KIND_DEFAULTS.get(kind, (MODEL, EFFORT))
+    model = model or previous.get("model") or kind_model
     if effort is None and model == previous.get("model"):
         effort = previous.get("effort")
+    default_effort = kind_effort if model == kind_model else EFFORT
     path = config.get("model_catalog_json")
     if not path or not Path(path).is_file():
-        return model, effort or EFFORT
+        return model, effort or default_effort
     models = read_json(path).get("models", [])
     entry = next((m for m in models if m.get("slug") == model), None)
     if entry is None:
         raise ValueError("模型目录中没有 " + model + "，可选：" + "、".join(m.get("slug", "") for m in models))
     levels = [level.get("effort") for level in entry.get("supported_reasoning_levels") or []]
     if effort is None:
-        effort = EFFORT if not levels or EFFORT in levels else entry.get("default_reasoning_level") or levels[-1]
+        effort = (default_effort if not levels or default_effort in levels
+                  else entry.get("default_reasoning_level") or levels[-1])
     elif levels and effort not in levels:
         raise ValueError(model + " 不支持推理强度 " + effort + "，可选：" + "、".join(levels))
     return model, effort
@@ -579,7 +585,7 @@ def start(root, kind, task_file, resume=None, model=None, effort=None):
     if not root.is_dir():
         raise ValueError("项目根目录不存在")
     task, session = prepare(root, kind, read_json(task_file), resume)
-    model, effort = pick_model(model, effort, user_config(), read_json(Path(resume) / "state.json") if resume else None)
+    model, effort = pick_model(model, effort, user_config(), read_json(Path(resume) / "state.json") if resume else None, kind)
     base = root / ".mhxy-workspace"
     jobs = checked_directory(base / "codex-cli", base)
     jobs.mkdir(parents=True, exist_ok=True)

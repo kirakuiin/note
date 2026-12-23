@@ -39,8 +39,8 @@ class FakeClient:
     def type_prefix(self):
         return {"bug": "BUG", "mark": "备忘", "sug": "建议"}
 
-    def issues(self, task_id, keyword="", length=200):
-        self.keyword = keyword
+    def issues(self, task_id, keyword="", length=200, assignee=""):
+        self.keyword, self.assignee = keyword, assignee
         return self.rows
 
     def issue(self, task_id, bug_id):
@@ -84,6 +84,16 @@ class PopoBugTests(unittest.TestCase):
         self.assertEqual(tasks[0]["members"], ["caoyuxuan01", "wangzhuowei", "ylyn3265"])
         self.assertEqual(tasks[0]["member_mails"], ["wangzhuowei@corp.netease.com", "yangmou@corp.netease.com"])
         self.assertEqual((tasks[0]["planner_id"], tasks[0]["subtickets"]["wangzhuowei"]), ("834463", "834466"))
+
+    def test_open_lists_only_my_unfinished_bugs(self):
+        mine = {**ROW, "assignee": "wangzhuowei"}
+        client = FakeClient([mine, {**mine, "_id": "back", "status": "完成转回"}, {**mine, "_id": "done", "status": "已完成"},
+                             {**mine, "_id": "other", "assignee": "ylyn3265"}])
+        out = p.open_bugs(client, "wangzhuowei")
+        self.assertEqual(client.assignee, "wangzhuowei")
+        self.assertEqual([g["task"]["id"] for g in out], ["t1", "t2"])
+        self.assertEqual([b["id"] for b in out[0]["bugs"]], ["b1", "back"])
+        self.assertEqual(p.open_bugs(FakeClient([{**mine, "status": "关闭"}]), "wangzhuowei"), [])
 
     def test_find_normalizes_whitespace(self):
         client = FakeClient([{**ROW, "_id": "other", "origin_subject": "别的"}, ROW])
@@ -139,6 +149,15 @@ class PopoBugTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in p.task_result(FakeClient(), "w")["tasks"]], ["t1", "t2"])   # 不给条件：全部
         self.assertEqual([t["id"] for t in p.task_result(FakeClient(), "w", task_id="t2")["tasks"]], ["t2"])
         self.assertEqual(p.task_result(FakeClient(), "w", "8854601", "t2")["tasks"], [])
+
+    def test_task_search_by_issue_number_or_name(self):
+        ids = lambda word: [t["id"] for t in p.task_result(FakeClient(), "w", "8854601", search=word)["tasks"]]  # noqa: E731
+        self.assertEqual(ids("834463"), ["t1"])            # 策划单号
+        self.assertEqual(ids("#834468"), ["t1"])           # 别的成员的子单号，可带 #
+        self.assertEqual(ids("奇袭"), ["t1"])              # 任务名的一段
+        self.assertEqual(ids("83446"), [])                 # 单号要整个相等，不做前缀匹配
+        self.assertEqual(ids("别的需求"), [])
+        self.assertEqual(ids(" "), ["t1"])                 # 空：不筛
 
     def test_note_appends_without_name_and_rejects_long_text(self):
         client = FakeClient(markdown="杨某: 已复现")

@@ -3,7 +3,9 @@
 
 设计与接口见 specs/2026-11-12-popo-bug-group-fix.md。子命令：
 
-    popo_bug.py task   [--group <群号>] [--id <任务ID>]      （都不给时列出与本人相关的全部进行中任务）
+    popo_bug.py task   [--group <群号>] [--id <任务ID>] [--search <单号或任务名里的字>]
+                       （都不给时列出与本人相关的全部进行中任务，很长；知道单号或名字时用 --search）
+    popo_bug.py open   （本人参与的进行中任务里，指派给本人、还没处理完的单，按任务分组）
     popo_bug.py find   --task <任务ID> --text <引用的原文>
     popo_bug.py show   --task <任务ID> --id <bug _id> [--save <项目根>]
     popo_bug.py create --task <任务ID> --text <内容> --reporter <报告人> [--type <工单类型>] [--assignee <账号>]
@@ -131,12 +133,13 @@ class Client:
                                             "mail": str(row.get("mail") or "").lower()}
         return out
 
-    def issues(self, task_id, keyword="", length=200):
+    def issues(self, task_id, keyword="", length=200, assignee=""):
         params = {"react": "1", "taskid": task_id, "start": 0, "length": length, "keyword": keyword,
                   "order_by": "status", "order_dir": "desc"}
         for key in ("status", "type", "priority", "author", "assignee", "followqa", "claim", "design_reply",
                     "design", "coder", "tag", "daily_red"):
             params[key] = ""
+        params["assignee"] = assignee
         rows = self.get("/mgr/task/get_issues_by_task", params).get("data")
         if not isinstance(rows, list):
             raise PopoBugError("工单列表结构已变化")
@@ -198,17 +201,28 @@ def task_brief(task, people=None):
     return brief
 
 
-def find_tasks(client, account, group=None, task_id=None):
-    """与账号相关的进行中任务；给了群号只留绑定了这个群的，给了任务 ID 只留那一个。"""
+def task_matches(brief, search):
+    """search：单号（可带 #）与策划单号或任一成员的易协作子单号相等，或者是任务名的一部分（不分大小写）。"""
+    word = str(search or "").strip().lstrip("#＃").strip().casefold()
+    if not word:
+        return True
+    if word.isdigit():
+        return word == brief["planner_id"] or word in brief["subtickets"].values()
+    return word in brief["name"].casefold()
+
+
+def find_tasks(client, account, group=None, task_id=None, search=None):
+    """与账号相关的进行中任务；给了群号只留绑定了这个群的，给了任务 ID 只留那一个，给了 search 只留对得上的。"""
     people = client.people()
-    return [task_brief(t, people) for t in client.tasks(account)
-            if (not group or str(group) in {str(g) for g in t.get("popo_group_num") or []})
-            and (not task_id or str(t.get("_id")) == str(task_id))]
+    return [brief for brief in (task_brief(t, people) for t in client.tasks(account)
+                                if (not group or str(group) in {str(g) for g in t.get("popo_group_num") or []})
+                                and (not task_id or str(t.get("_id")) == str(task_id)))
+            if task_matches(brief, search)]
 
 
-def task_result(client, account, group=None, task_id=None):
+def task_result(client, account, group=None, task_id=None, search=None):
     """task 命令的输出：任务列表，加上平台的消息前缀表（调用方据此判断群消息是不是在报问题）。"""
-    return {"tasks": find_tasks(client, account, group, task_id), "type_prefix": client.type_prefix()}
+    return {"tasks": find_tasks(client, account, group, task_id, search), "type_prefix": client.type_prefix()}
 
 
 def bug_brief(row):
@@ -226,6 +240,21 @@ def keyword_for(text):
 
 
 OPEN_STATUSES = ("新建", "描述不清", "完成转回")   # 还需要开发处理的状态（与 popo-issue-fetch 的 --status open 一致）
+
+
+def open_bugs(client, account):
+    """指派给本人、还没处理完的单，只列有单的任务：[{"task": 任务, "bugs": [单…]}]。供调用方定时检查。"""
+    people, out = client.people(), []
+    for task in client.tasks(account):
+        rows = client.issues(str(task.get("_id") or ""), length=1000, assignee=account)
+        bugs = [bug_brief(row) for row in rows
+                if str(row.get("assignee") or "") == account and str(row.get("status") or "") in OPEN_STATUSES]
+        if bugs:
+            brief = task_brief(task, people)
+            for name in ("members", "member_mails"):    # 名单很长，这里用不上
+                brief.pop(name, None)
+            out.append({"task": brief, "bugs": bugs})
+    return out
 
 
 def strip_lead_mentions(text):
@@ -389,8 +418,10 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("task", "find", "show", "create", "note", "status"))
+    parser.add_argument("action", choices=("task", "open", "find", "show", "create", "note", "status"))
     parser.add_argument("--group", help="task：只列绑定了这个群的任务")
+    parser.add_argument("--search", help="task：只列对得上的任务。写易协作单号（策划单号或任一成员的子单号，可带 #）"
+                                         "或任务名里的一段文字")
     parser.add_argument("--task", help="任务 ID（task 输出的 id）")
     parser.add_argument("--id", help="bug 单的 _id（find、create 输出的 id）；task 命令里是任务 ID")
     parser.add_argument("--text", help="find：引用的原文；create：内容；note：备注正文")
@@ -405,7 +436,7 @@ def main(argv=None):
                         default=Path.home() / workspace.DIRECTORY / "config.json")
     args = parser.parse_args(argv)
     try:
-        need = {"task": (), "find": ("task", "text"), "show": ("task", "id"),
+        need = {"task": (), "open": (), "find": ("task", "text"), "show": ("task", "id"),
                 "create": ("task", "text", "reporter"), "note": ("task", "id", "prefix", "text"),
                 "status": ("task", "id", "to")}[args.action]
         missing = [f"--{name}" for name in need if not getattr(args, name)]
@@ -419,7 +450,9 @@ def main(argv=None):
             raise PopoBugError(f"备注正文要写、且不超过 {NOTE_MAX} 个字")
         client, account = connect(args.config)
         if args.action == "task":
-            result = task_result(client, account, args.group, args.id)
+            result = task_result(client, account, args.group, args.id, args.search)
+        elif args.action == "open":
+            result = {"account": account, "tasks": open_bugs(client, account)}
         elif args.action == "find":
             result = {"bug": find_bug(client, args.task, args.text)}
         elif args.action == "show":

@@ -20,13 +20,15 @@
 - 查客户端 API 先看项目 `docs/`、`stub/`、`tutorial/`；注意区分 PC、互通和高清资源。
 - `C_xx.xxx` 不一定进入引擎：先查 `worldadapt` 及 `com_xxx.py` 等 Entity-Component 脚本代理，再决定是否追到引擎。
 - 本服 TXOS 协议先查 `prot/*_pto.py`；跨服 MOS 数据结构查 `package/mos_universal/`，两者不要混用。
+- 问题涉及服务端（协议字段含义、数据由谁下发、服务端为什么这样处理）时，先用 codeviewer 的 `search_code`（`code_dir="server"`）查服务端代码，再下结论；不猜测，也不直接说“客户端这边看不到”。默认查 trunk，问题出在其他分支时指定 `branch`。工具没加载时先用 ToolSearch 加载；连接失败就说明没查到。委派 Codex 调查时，在 `mcp_tools` 里列出要用的 codeviewer 工具。
 - 用户要求生成可复制到指令平台的函数调用时，用 `$$call 模块名.函数名(参数名={p_1}, 参数名={p_2})`：整条指令在一个物理行内，单独放在代码块中，不拆行、不夹说明；外接参数按顺序写字面量占位符 `{p_1}`、`{p_2}`…（保留花括号），含义、顺序和建议默认值写在代码块外；参数依据函数当前的实际签名。生成指令不等于执行，需要执行客户端 Python 时按 `game-debugging.md`。
 - 确认客户端操作是否报错时，按 `game-debugging.md`「收集客户端报错」收集；客户端目录 `Log/` 下的运行日志只作补充。
 - “制作单”“pm 单”“维护单”“工单”默认指易协作上的工单：按 `task-tracking.md` 用 `pm_issues.py` 查询，不用 `popo-issue-fetch` 或 `pm-mcp` 技能。只有用户明确说 popo 提单平台、bug 单，或给出 popo 的 6 位单号时，才用 `popo-issue-fetch`。
+- 用户点名的技能不在当前会话的技能列表里时，先到技能库里找：`python "{{workspace_script}}" skill-find --root "." --skill 名字或关键词`（`--skill` 可重复）。找到就读它的 `SKILL.md` 照着做，其中的相对路径以它所在目录为准；有多个候选时列出来请用户选；找不到就直说，不猜，也不安装到全局技能目录。技能库里的技能只提供做法，本区段的规则（如提交前确认）照样适用。
 - 工作区文档只用于定位；行为以实际代码、spec 和验证结果为准。
 
 ### 开发流程
-设计或修改代码按以下步骤进行；小改动（标准见 `engineering-principles.md`「编码前先设计」）不写 spec、不做 Codex review。
+设计或修改代码按以下步骤进行；小改动（标准见 `engineering-principles.md`「编码前先设计」）不写 spec；Codex review 除纯视觉、不涉及逻辑的改动外都要做（见 `code-review.md`）。
 1. 讨论需求：读代码委派 Codex 调查，结束时给出方案流程图请用户确认。
 2. 写 spec：只留档，不需确认。
 3. 编码：主线程负责，可拆开的大改动可委派子代理并行，见 `engineering-principles.md`「编码」。
@@ -74,7 +76,9 @@ Claude 主会话在第 2、4、6 步完成后和开始另一项功能前检查�
 | SVN 合并：把修订合到另一个分支（研发分支合到外放分支或 trunk、把主干同步到研发分支）、处理合并冲突 | `svn-merge.md`；只用本 skill 的 `svn_merge.py`，不手写 `svn merge`，不用独立的 `svn-merge` 技能 |
 | 查配置字段的含义，修改配置、初始化、清理 `.mhxy-workspace/` | `workspace-management.md` |
 | 提示词明确要求“按无人值守模式处理工单”；或用户要求生成工单处理报告 | `unattended.md` |
+| 给策划、美术出带录像的表现报告（界面、动效、战斗演出） | `showcase-report.md`；录像同时遵循 `game-debugging.md`「用例执行器」 |
 | Claude 主会话：流程检查点的会话交接、提交后的记忆整理和经验沉淀 | `session.md` |
+| 看 tcp 资源：渲染帧、看 key 点、多层按 key 点叠加对比（不走 openforge 的 resource_info／resource_preview） | `tcp-view.md` |
 | 处理 tcp／spr 资源：改 key 点、png 转 tcp、查 TCP 头参数、排查 pp 染色 | `C:/Users/wangzhuowei/note/Obsidian Vault/Netease/2-Wiki/梦幻西游客户端/TCP资源工具链速查.md`；不手写二进制改资源 |
 | 开始处理某个模块、玩法或某类资源前（调查、编码、调试、测试都算），以及遇到疑难问题（定位、调试、工具或环境故障等）时 | 先扫一眼 `~/.mhxy-workspace/lessons/INDEX.md`（存在时；同一上下文扫过且未变化时不重复），只读标题与当前任务相关的主题文件，没有相关的就跳过 |
 

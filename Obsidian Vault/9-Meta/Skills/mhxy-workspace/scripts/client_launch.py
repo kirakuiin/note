@@ -7,7 +7,7 @@
   doctor     普通权限：检查部署和配置，列出缺什么、怎么补。
   launch     普通权限：确认客户端目录的类型（update.ini）与 --platform 一致；查本机在线设备占用的账号，
              选账号池中第一个空闲账号，触发计划任务启动客户端，
-             等新设备登录上线后返回 devid。
+             等新设备登录上线后返回 devid。全机一次只启动一台，同时来的排队；账号都被占用时等别的测试释放。
   select     普通权限：为当前工作区确定指定类型（PC／互通）的测试设备。在线设备中选第一台类型相符、
              加载当前工作区源码、没有设备锁的；没有就 launch 一台。不需要用户确认。
   close      普通权限：关闭登记过的（本脚本启动的）客户端：--mine 为当前工作区、当前发起方的全部，
@@ -24,9 +24,11 @@ launch 启动的客户端登记在 %LOCALAPPDATA%/mhxy-cli-testing/clients（cli
 import argparse
 import base64
 import configparser
+import contextlib
 import ctypes
 import hashlib
 import json
+import msvcrt
 import os
 from pathlib import Path
 import shutil
@@ -67,6 +69,9 @@ PLATFORMS = {"win32": "pc", "mobile": "ht"}  # C_app.get_platform() 的返回值
 PLATFORM_NAMES = {"pc": "PC", "ht": "互通"}
 LOCKS = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "mhxy-cli-testing/locks"
 IDLE_MINUTES = 30  # client_idle_minutes 未配置时的空闲阈值
+LAUNCH_WAIT = 1800  # 秒；排队等别的工作区启动完客户端的上限（一次启动最多约 5 分钟）
+ACCOUNT_WAIT = 2400  # 秒；账号都被占用时等释放的上限，比默认空闲阈值长，崩溃会话留下的客户端能等到被兜底关掉
+ACCOUNT_POLL = 20  # 秒；等账号时多久看一次
 QUIT_WAIT = 30  # 秒；让客户端自己退出后等待进程结束
 OWNER_ENV = "MHXY_CLIENT_OWNER"  # 发起方（如 popo-agent-service 的 issue:<工单号>）
 # 在客户端进程内先核对进程号再退出：devid 可能在重启后被另一台客户端沿用
@@ -353,6 +358,36 @@ def server_areas(config, platform="pc"):
     return {}
 
 
+# 未配置 login_server 时按分支给的默认服务器：外测（test_ 周期分支）对应模拟15，trunk 对应模拟14。
+# 用户说明的服务器（--server）和工作区配置 login_server 都优先于这里。
+DEFAULT_SERVER_TEST = "模拟15"
+DEFAULT_SERVER_TRUNK = "模拟14"
+
+
+def default_server(root):
+    """按工作副本分支返回默认服务器名；svn 不可用或不是 trunk、外测分支时返回 None。"""
+    branch = workspace.svn_branch(root)
+    if not branch:
+        return None
+    if branch["kind"] == "trunk":
+        return DEFAULT_SERVER_TRUNK
+    if branch["kind"] == "周期分支" and branch["name"].startswith("test_"):
+        return DEFAULT_SERVER_TEST
+    return None
+
+
+def resolve_server_name(root, config, server=None):
+    """返回 (服务器名, 来源)：--server > 工作区配置 login_server > 分支默认；都没有时为 (None, None)。"""
+    if server:
+        return server, "cli"
+    if config.get("login_server"):
+        return config["login_server"], "config"
+    default = default_server(root)
+    if default:
+        return default, "branch_default"
+    return None, None
+
+
 def lookup_server(name, config, platform="pc"):
     """解析服务器名；模拟服不访问内服服务器列表和 server.ini。"""
     if name.strip().startswith(MOCK_PREFIX):
@@ -513,9 +548,9 @@ def doctor(root, global_config, platform="pc"):
         info["workspace"] = workspace_dir(root)
     except LaunchError as error:
         problems.append({"item": "workspace", "problem": str(error), "fix": "按问题描述调整目录"})
-    server = config.get("login_server")
+    server, info["server_source"] = resolve_server_name(root, config)
     if not server:
-        problems.append({"item": "服务器", "problem": "当前工作区未配置 login_server",
+        problems.append({"item": "服务器", "problem": "当前工作区未配置 login_server，且分支不是 trunk 或外测分支，没有默认服务器",
                          "fix": f'python "{SCRIPTS / "workspace.py"}" config --root "<项目>" '
                                 '--set-local "login_server=<服务器名>" --apply'})
     else:
@@ -540,6 +575,48 @@ def wait_result(request_id, timeout=30):
     raise LaunchError("计划任务没有返回结果：确认已运行 install，任务未被禁用", "task_no_result")
 
 
+@contextlib.contextmanager
+def exclusive(name, wait):
+    """全机互斥：持有 STATE_DIR/<name>.lock 的系统文件锁，进程退出或被杀时系统自动释放。"""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / f"{name}.lock", "a+b") as handle:
+        deadline = time.time() + wait
+        while True:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise LaunchError(f"等了 {wait} 秒，别的会话仍在启动或关闭客户端", "launch_busy") from None
+                time.sleep(1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def run_task(request):
+    """把请求交给计划任务并等结果。请求和结果各只有一个文件，所以启动和关闭要排队。"""
+    with exclusive("request", 120):
+        temporary = STATE_DIR / "request.json.tmp"
+        temporary.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, STATE_DIR / "request.json")
+        completed = subprocess.run(["schtasks", "/run", "/tn", TASK], capture_output=True, timeout=30)
+        if completed.returncode:
+            (STATE_DIR / "request.json").unlink(missing_ok=True)
+            raise LaunchError(f"触发计划任务失败：{workspace.decode_output(completed.stderr).strip()}；"
+                              "运行 doctor 检查部署", "task_failed")
+        return wait_result(request["id"])
+
+
+def registered_accounts():
+    """登记中还在运行的客户端用的账号：正在登录、读不出账号的客户端也算占用。"""
+    return {normalize_account(entry["account"]): entry.get("devid") or f"pid:{entry['pid']}"
+            for entry in registry.entries() if entry.get("account") and registry.alive(entry)}
+
+
 def register_launch(plan, root, owner):
     """登记刚启动的客户端；进程已经退出（读不到创建时间）时不登记，返回 None。"""
     if not plan.get("pid"):
@@ -551,43 +628,57 @@ def register_launch(plan, root, owner):
                              client_dir=plan["client_dir"], root=str(Path(root).resolve()), owner=owner)
 
 
-def launch(root, global_config, platform="pc", server=None, timeout=240, dry_run=False, owner=None):
+def launch(root, global_config, platform="pc", server=None, timeout=240, dry_run=False, owner=None,
+           account_wait=ACCOUNT_WAIT):
+    """启动并登录一台客户端。
+
+    从选账号到登录完成全机串行，避免两个会话选中同一个账号；账号都被占用时放开锁，等别的测试释放。
+    """
     config = workspace.load_config(root, global_config)
     client = config.get(f"{platform}_client_dir")
     if not client or not (Path(client) / EXE).is_file():
         raise LaunchError(f"{platform}_client_dir 未配置或缺少 {EXE}", "need_config")
     check_client_platform(client, platform)
     work = workspace_dir(root)
-    server = server or config.get("login_server")
+    server, server_source = resolve_server_name(root, config, server)
     if not server:
-        raise LaunchError("当前工作区未配置服务器：问用户这个分支用哪个服务器，用 workspace.py config --root "
-                          "<项目> --set-local \"login_server=<名字>\" --apply 保存后重试", "need_server")
+        raise LaunchError("当前工作区未配置服务器，且分支不是 trunk 或外测分支，没有默认服务器：问用户这个分支用哪个"
+                          "服务器，用 workspace.py config --root <项目> --set-local \"login_server=<名字>\" --apply "
+                          "保存后重试", "need_server")
     svrfield, svrname = lookup_server(server, config, platform)
     pool = config.get("login_accounts")
     if not pool:
         raise LaunchError("账号池为空：请用户在交互终端运行 workspace.py login-account 添加账号", "need_accounts")
-    devices, occupied, unknown = scan_accounts()
-    account = choose_account(pool, occupied)
-    plan = {"client_dir": client, "platform": platform, "workspace": work, "svrfield": svrfield, "svrname": svrname,
-            "occupied": occupied, "unknown_devices": unknown}
-    if account is None:
-        raise LaunchError("账号池中的账号都已被本机在线客户端占用，停止自动启动", "all_occupied", **plan)
-    plan["account"] = account
-    if dry_run:
-        return {"action": "launch", "dry_run": True, **plan}
-    request_id = uuid.uuid4().hex
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    request = {"id": request_id, "client_dir": str(Path(client)), "workspace": work, "account": account,
-               "svrfield": svrfield, "svrname": svrname, "roleidx": 0}
-    temporary = STATE_DIR / "request.json.tmp"
-    temporary.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, STATE_DIR / "request.json")
-    completed = subprocess.run(["schtasks", "/run", "/tn", TASK], capture_output=True, timeout=30)
-    if completed.returncode:
-        (STATE_DIR / "request.json").unlink(missing_ok=True)
-        raise LaunchError(f"触发计划任务失败：{workspace.decode_output(completed.stderr).strip()}；"
-                          "运行 doctor 检查部署", "task_failed")
-    result = wait_result(request_id)
+    base = {"client_dir": client, "platform": platform, "workspace": work, "svrfield": svrfield, "svrname": svrname,
+            "server_source": server_source}
+
+    def pick():
+        devices, occupied, unknown = scan_accounts()
+        occupied = {**registered_accounts(), **occupied}
+        return devices, {**base, "occupied": occupied, "unknown_devices": unknown,
+                         "account": choose_account(pool, occupied)}
+
+    deadline = time.time() + (0 if dry_run else account_wait)
+    while True:
+        with contextlib.nullcontext() if dry_run else exclusive("launch", LAUNCH_WAIT):
+            devices, plan = pick()
+            if plan["account"] is not None:
+                if dry_run:
+                    return {"action": "launch", "dry_run": True, **plan}
+                return start_client(plan, devices, root, owner, timeout)
+        if time.time() >= deadline:
+            raise LaunchError("账号池中的账号都已被本机客户端占用"
+                              + ("" if dry_run else f"，等了 {account_wait // 60} 分钟仍没有空出来"),
+                              "all_occupied", **plan)
+        time.sleep(ACCOUNT_POLL)
+        auto_reap(root, global_config, False)
+
+
+def start_client(plan, devices, root, owner, timeout):
+    """按 plan 启动客户端，等它以指定账号登录、并确认加载的是 root 的源码。调用方持有启动锁。"""
+    client, account = plan["client_dir"], plan["account"]
+    result = run_task({"id": uuid.uuid4().hex, "client_dir": str(Path(client)), "workspace": plan["workspace"],
+                       "account": account, "svrfield": plan["svrfield"], "svrname": plan["svrname"], "roleidx": 0})
     if result.get("error"):
         raise LaunchError(f"启动器报错：{result['error']}", "launcher_error")
     plan["pid"] = result.get("pid")
@@ -603,7 +694,8 @@ def launch(root, global_config, platform="pc", server=None, timeout=240, dry_run
                 if device["devid"] in before:
                     continue
                 try:
-                    if device_account(device["devid"]) == target:
+                    info = device_info(device["devid"])
+                    if info["account"] == target and loads_workspace(info["source"], root):
                         if entry:
                             registry.update(entry, devid=device["devid"], last_used=time.time())
                         return {"action": "launch", "devid": device["devid"], "name": device.get("name"), **plan}
@@ -611,7 +703,7 @@ def launch(root, global_config, platform="pc", server=None, timeout=240, dry_run
                     continue  # 客户端仍在初始化
         except (LaunchError, OSError):
             continue
-    raise LaunchError(f"{timeout} 秒内没有等到账号 {account} 的新设备上线：检查客户端是否停在登录界面或报错，"
+    raise LaunchError(f"{timeout} 秒内没有等到账号 {account} 登录、且加载当前工作区源码的新设备：检查客户端是否停在登录界面或报错，"
                       f"日志见 {client}/Log/ 中进程号 {plan['pid']} 对应的文件；收集完日志后用 close --pid "
                       f"{plan['pid']} 关闭", "device_timeout", **plan)
 
@@ -677,17 +769,8 @@ def quit_by_mcp(entry):
 
 def close_by_task(entry):
     """由计划任务（管理员权限）结束进程；返回启动器的结果。"""
-    request_id = uuid.uuid4().hex
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    request = {"id": request_id, "action": "close", "pid": int(entry["pid"]), "created": int(entry["created"])}
-    temporary = STATE_DIR / "request.json.tmp"
-    temporary.write_text(json.dumps(request), encoding="utf-8")
-    os.replace(temporary, STATE_DIR / "request.json")
-    completed = subprocess.run(["schtasks", "/run", "/tn", TASK], capture_output=True, timeout=30)
-    if completed.returncode:
-        (STATE_DIR / "request.json").unlink(missing_ok=True)
-        raise LaunchError(f"触发计划任务失败：{workspace.decode_output(completed.stderr).strip()}", "task_failed")
-    result = wait_result(request_id)
+    result = run_task({"id": uuid.uuid4().hex, "action": "close", "pid": int(entry["pid"]),
+                       "created": int(entry["created"])})
     if result.get("error"):
         hint = "；启动器版本过旧，请在管理员 PowerShell 重新运行 install" if "启动请求字段无效" in result["error"] else ""
         raise LaunchError(f"启动器报错：{result['error']}{hint}", "launcher_error")

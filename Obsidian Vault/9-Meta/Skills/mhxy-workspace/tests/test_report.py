@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -82,6 +83,77 @@ class ReportTests(Workspace):
                                     "unverified": ["监听 <多> 1"], "restoration": "restored", "results": []},
                                    ensure_ascii=False), encoding="utf-8")
         return path
+
+    def test_prefab_changes_compared_with_full_resources(self):
+        prefab = "../_test/ui/box.mhprefab"
+        self.repository.import_tree({"ui/box.mhprefab": '{\n"x":1,\n"y":2\n}\n'}, "all_res")
+        self.repository.import_tree({"keep.txt": "x"}, "res")
+        code, _, error = run(report, *self.build_args, "--path", prefab)
+        self.assertEqual(code, 1)
+        self.assertIn("不是 SVN 工作副本", error["error"])
+        resource = self.repository.checkout("res", self.root.parent / "_test")
+        (resource / "ui").mkdir()
+        (resource / "ui/box.mhprefab").write_text('{\n"x":9,\n"y":2\n}\n', encoding="utf-8")
+        with patch.object(report.resources, "BASE_URL", self.repository.url + "/all_res"):
+            code, result, error = run(report, *self.build_args, "--path", prefab)      # 只改资源：不带上代码里的改动
+            self.assertEqual((code, error), (0, None))
+            self.assertEqual(result["changed_files"], [prefab])
+            page = (Path(result["report_dir"]) / "index.html").read_text(encoding="utf-8")
+            self.assertIn('-&quot;x&quot;:1', page.replace('"x"', "&quot;x&quot;"))
+            self.assertIn('+&quot;x&quot;:9', page.replace('"x"', "&quot;x&quot;"))
+            code, result, _ = run(report, *self.build_args, "--path", "gameplay/a.py", "--path", prefab)
+        self.assertEqual(result["changed_files"], ["gameplay/a.py", prefab])
+        svn_fixture.svn("add", "-q", "ui", cwd=resource)
+        svn_fixture.svn("commit", "-q", "-m", "x", cwd=resource)
+        self.assertEqual(run(report, *self.build_args, "--path", prefab)[0], 1)         # 没有本地改动
+        (resource / "ui/box.mhprefab").write_text('{\n"x":777,\n"y":2\n}\n', encoding="utf-8")
+        self.assertEqual(run(report, *self.build_args, "--path", prefab)[1]["changed_files"], [prefab])
+        self.assertEqual(run(report, *self.build_args, "--path", "../_test/addon/x.tcp")[0], 1)
+
+    def test_evidence_is_checked_against_kind_and_last_change(self):
+        only = ("--path", "gameplay/a.py")
+        build = (*self.build_args, *only)
+        code, _, error = run(report, *build, "--evidence", "录屏")
+        self.assertEqual(code, 1)
+        self.assertIn("缺少修复后的证据", error["error"])
+        self.assertFalse((self.personal / "reports/860053").exists())
+        shot = self.write("shot.png", "png")
+        for kind in ("截图", "用例"):
+            code, _, error = run(report, *build, "--evidence", kind, "--media", shot)
+            self.assertIn("--evidence-note", error["error"])
+        self.assertEqual(run(report, *build, "--evidence", "录屏", "--media", shot)[0], 1)     # 只有截图不够
+        code, result, _ = run(report, *build, "--evidence", "截图", "--evidence-note", "只改了 <文案>", "--media", shot)
+        self.assertEqual((code, result["evidence"]["images"]), (0, 1))
+        page = (Path(result["report_dir"]) / "index.html").read_text(encoding="utf-8")
+        self.assertIn("不需要录屏的原因：只改了 &lt;文案&gt;", page)
+        case = self.case_report()
+        code, result, error = run(report, *build, "--evidence", "录屏", "--case-report", "latest")
+        self.assertEqual((code, error, result["evidence"]["videos"]), (0, None, 1))
+        later = case.stat().st_mtime + 60                                                     # 之后又改了代码
+        os.utime(self.root / "gameplay/a.py", (later, later))
+        for argv in (("录屏",), ("用例", "--evidence-note", "纯报错")):
+            self.assertEqual(run(report, *build, "--case-report", "latest", "--evidence", *argv)[0], 1)
+        self.assertEqual(run(report, *build, "--case-report", "latest", "--evidence", "录屏",
+                             "--status", "需要你处理")[0], 0)                                   # 停下的报告不核对
+
+    def test_case_evidence_needs_a_passed_report(self):
+        path = self.case_report("failed")
+        argv = (*self.build_args, "--path", "gameplay/a.py", "--case-report", path, "--evidence", "用例",
+                "--evidence-note", "纯报错")
+        self.assertEqual(run(report, *argv)[0], 1)
+        path.write_text(path.read_text(encoding="utf-8").replace("failed", "passed"), encoding="utf-8")
+        self.assertEqual(run(report, *argv)[1]["evidence"]["passed_cases"], 1)
+
+    def test_prefab_change_always_needs_a_video(self):
+        with self.assertRaisesRegex(report.ReportError, "prefab"):
+            report.check_evidence("截图", "x", ["../_test/ui/a.mhprefab"], [{"kind": "image"}], [])
+
+    def test_result_accepts_prefab_paths_only(self):
+        stop = ("result", *self.common, "--status", "需要你处理", "--reason", "x", "--file")
+        code, result, _ = run(unattended, *stop, "../_test/ui_ht/Mbox.mhprefab")
+        self.assertEqual((code, result["result"]["changed_files"]), (0, ["../_test/ui_ht/Mbox.mhprefab"]))
+        for bad in ("../_test/addon/x.tcp", "../other/ui/a.mhprefab", "../_test/ui/../../x.mhprefab"):
+            self.assertEqual(run(unattended, *stop, bad)[0], 1)
 
     def test_build_collects_changes_and_escapes_everything(self):
         self.case_report()
@@ -247,9 +319,56 @@ class UnattendedResultTests(Workspace):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.report = self.write("reports/860053/index.html", "<html>")
+        self.report_data("860053")
         self.ready = ("result", *self.common, "--status", "待提交", "--reason", "已修复",
                       "--file", "gameplay\\a.py", "--file", "gameplay/a.py", "--message", "finish #860053 x：y",
-                      "--self-check", "自检通过", "--report", self.report.parent)
+                      "--self-check", "自检通过", "--report", self.report.parent, "--review-skip", "只改了文案")
+
+    def report_data(self, issue_id, folder=None, **changes):
+        """report.py build 核对过证据之后留下的数据。"""
+        data = {"issue_id": issue_id, "changes": [{"path": "gameplay/a.py"}],
+                "evidence": {"kind": "录屏", "note": "", "videos": 1, "images": 0, "passed_cases": 1}, **changes}
+        return self.write(f"reports/{folder or issue_id}/report.json", json.dumps(data, ensure_ascii=False))
+
+    def test_ready_result_needs_checked_evidence(self):
+        for changes, expected in (({"evidence": None}, "没有核对过"), ({"changes": []}, "全部改动文件")):
+            self.report_data("860053", **changes)
+            self.assertIn(expected, run(unattended, *self.ready)[2]["error"])
+        self.report_data("860001", folder="860053")
+        self.assertIn("860001", run(unattended, *self.ready)[2]["error"])
+        path = self.report_data("860053", changes=[{"path": "gameplay/"}])                   # 新目录
+        self.assertEqual(run(unattended, *self.ready)[0], 0)
+        later = path.stat().st_mtime + 60
+        os.utime(self.root / "gameplay/a.py", (later, later))
+        self.assertIn("又改了文件", run(unattended, *self.ready)[2]["error"])
+        path.unlink()
+        self.assertIn("report.py build", run(unattended, *self.ready)[2]["error"])
+
+    @svn_fixture.requires_svn
+    def test_ready_result_accounts_for_review(self):
+        bare = self.ready[:-2]
+        for extra in ((), ("--review-rounds", "1", "--review-skip", "x"), ("--review-skip", " ")):
+            self.assertIn("只能给一个", run(unattended, *bare, *extra)[2]["error"])
+        self.assertEqual(run(unattended, *self.ready)[1]["result"]["review"], {"rounds": 0, "note": "只改了文案"})
+        self.assertEqual(run(unattended, *bare, "--review-rounds", "4")[0], 1)
+        code_file = self.root / "gameplay/a.py"
+        code_file.write_text("# -*- coding: utf-8 -*-\nVALUE = 2\n", encoding="utf-8")
+        self.report_data("860053")
+        done = (*bare, "--review-rounds", "2")
+        self.assertIn("--mark-reviewed", run(unattended, *done)[2]["error"])                  # 说做过但没有记录
+        unattended.precommit.mark_reviewed(self.root)
+        code, output, error = run(unattended, *done)
+        self.assertEqual((code, error, output["result"]["review"]), (0, None, {"rounds": 2, "note": ""}))
+        (self.root / "gameplay/b.py").write_text("# -*- coding: utf-8 -*-\nB = 1\n", encoding="utf-8")
+        self.assertEqual(run(unattended, *done)[0], 0)                                        # 别的文件变了不影响
+        code_file.write_text("# -*- coding: utf-8 -*-\nVALUE = 3\n", encoding="utf-8")
+        self.report_data("860053")
+        self.assertIn("又改过", run(unattended, *done)[2]["error"])
+
+    def test_prefab_only_needs_no_review(self):
+        self.assertEqual(unattended.review_record(self.root, ["../_test/ui/a.mhprefab"], None, None)["rounds"], 0)
+        with self.assertRaises(unattended.ResultError):
+            unattended.review_record(self.root, ["../_test/ui/a.mhprefab", "gameplay/a.py"], None, None)
 
     def test_ready_result_has_fixed_fields(self):
         code, output, error = run(unattended, *self.ready)
@@ -257,7 +376,7 @@ class UnattendedResultTests(Workspace):
         path = self.personal / "unattended/860053/result.json"
         self.assertEqual(Path(output["path"]), path)
         saved = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(tuple(saved), unattended.FIELDS)
+        self.assertEqual(tuple(saved), unattended.FIELDS + ("evidence", "review"))
         self.assertEqual((saved["status"], saved["changed_files"], saved["branch"]),
                          ("待提交", ["gameplay/a.py"], {"name": "trunk"}))
         self.assertEqual(Path(saved["report_path"]), self.report)
@@ -267,16 +386,17 @@ class UnattendedResultTests(Workspace):
     def test_popo_issue_requires_bug_note(self):
         popo = ("--root", self.root, "--issue-id", "popo-297291", "--global-config", self.config)
         self.write("reports/popo-297291/index.html", "<html>")
+        self.report_data("popo-297291")
         ready = ("result", *popo, "--status", "待提交", "--reason", "已修复", "--file", "gameplay/a.py",
                  "--message", "#834463 #跟测 bugfix %297291 #Y袁延亮 x", "--self-check", "通过",
-                 "--report", self.personal / "reports/popo-297291")
+                 "--report", self.personal / "reports/popo-297291", "--review-skip", "只改了坐标")
         code, _, error = run(unattended, *ready)
         self.assertEqual(code, 1)
         self.assertIn("--bug-note", error["error"])
         code, output, error = run(unattended, *ready, "--bug-note", "返回键改用原按钮坐标")
         self.assertEqual((code, error), (0, None))
         saved = json.loads((self.personal / "unattended/popo-297291/result.json").read_text(encoding="utf-8"))
-        self.assertEqual(tuple(saved), unattended.FIELDS + ("bug_note",))
+        self.assertEqual(tuple(saved), unattended.FIELDS + ("bug_note", "evidence", "review"))
         self.assertEqual(saved["bug_note"], "返回键改用原按钮坐标")
         code, shown, _ = run(unattended, "show", *popo)
         self.assertEqual((code, shown["result"]), (0, saved))
@@ -303,7 +423,7 @@ class UnattendedResultTests(Workspace):
         code, output, error = run(unattended, *self.ready, *pm)
         self.assertEqual((code, error), (0, None))
         saved = output["result"]
-        self.assertEqual(tuple(saved), unattended.FIELDS + ("pm_update",))
+        self.assertEqual(tuple(saved), unattended.FIELDS + ("pm_update", "evidence", "review"))
         # 给了状态而没给级别时，无人值守的单默认 L4
         self.assertEqual(saved["pm_update"], {"status": "代码审查", "status_from": "新建,10%",
                                               "ai_level": "L4 - 全自主Agent", "hours": "0.2",
@@ -400,7 +520,7 @@ class UnattendedResultTests(Workspace):
         code, output, error = run(unattended, *self.ready, "--candidates-file", test_result, *pm)
         self.assertEqual((code, error), (0, None))
         saved = output["result"]
-        self.assertEqual(tuple(saved), unattended.FIELDS + ("candidates", "pm_update"))
+        self.assertEqual(tuple(saved), unattended.FIELDS + ("candidates", "pm_update", "evidence", "review"))
         self.assertEqual(saved["candidates"], [item])
         self.assertEqual(tuple(saved["candidates"][0]), unattended.CANDIDATE_KEYS)
         code, shown, _ = run(unattended, "show", *self.common)

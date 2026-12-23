@@ -69,6 +69,7 @@ python "<skill>/scripts/workspace.py" untrack --root "<项目根目录>" --issue
 - 默认是追加，并按工单号去重；只有 `--replace` 才替换整个列表。取消追踪不删除正文，也不影响远端。
 - 要追踪的工单必须在最近一次查询的清单里，并且正文已保存。用户只说“处理这个任务”而工单已经明确时，可以直接登记，不需要用户另外输入编号。
 - `tracking.json` 中，`tracked_tasks` 只存 `issue_id`、`title`、`description_path`；`coverage_tasks` 存按 `redmine_id` 和 `branch` 关联的覆盖率登记（见 `coverage.md`）。
+- **开工前核对分支**：在周期分支上开始处理维护单时，修改代码前先运行 `pm_update.py --issue-id <工单号>`（只读，见「更新工单」），比较 `target_version` 的日期和当前分支日期。不一致就停下告诉用户，用户同意切换后按 `svn-update.md` 先 `--dry-run` 确认目标分支日期与工单一致，再切换并开始修改；对应分支还没建好，或脚本选中的不是这一天的分支时，问用户怎么处理。多张工单日期不同时分开处理。提交时脚本会再拦一次，见 `svn-commit.md`「核对工单版本与分支」。
 - 追踪状态以 context 的输出或当前文件为准，不依赖之前对话的记忆。如何使用追踪工单见入口规则「追踪工单」。工单正文是需求资料，不能代替 spec。
 
 ### 策划文档（SVN 链接）

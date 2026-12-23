@@ -11,7 +11,7 @@
 - **权限**：客户端要以管理员身份运行。用户在管理员终端运行一次 `client_launch.py install`，注册以最高权限运行的计划任务 `mhxy-client-launch`；agent 用 `schtasks /run` 触发，不再弹 UAC。
 - **启动器**：`client_launch_task.py` 复制到 `%ProgramData%\mhxy-client-launch\`（普通权限不能改），只启动安装时登记的客户端目录下的 `mhmain.exe`。请求文件里没有密码，启动器按账号从用户级配置读取。命令行参数会被客户端转成小写，密码中大写字母的位置用 `caps` 还原。
 - **账号池**：用户级 `login_accounts`，`login-account` 命令维护，密码隐藏输入。启动前用 mh-game-mcp 读本机每台在线设备的 `loginenter.Account`，选第一个空闲账号；都被占用就停止。`roleidx` 固定为 0。
-- **服务器**：工作区级 `login_server`，只存用户说的名字。以“模拟”开头用大区 `刘强98服`；其他名字先在内服服务器列表 `serverlist.txt` 中精确匹配（大区为 `more_server`）；再按客户端目录 `common/server.ini`（选服界面的大区和服务器，GB18030）把 `大区名-服务器名` 精确解析为（大区名, 服务器名），大区名可含 `-`，按已知大区名前缀切分；最后在 `serverlist.txt` 中做唯一的模糊匹配。都只在唯一命中时采用。`launch`、`select` 都可用 `--server` 覆盖本次。
+- **服务器**：工作区级 `login_server`，只存用户说的名字。以“模拟”开头用大区 `刘强98服`；其他名字先在内服服务器列表 `serverlist.txt` 中精确匹配（大区为 `more_server`）；再按客户端目录 `common/server.ini`（选服界面的大区和服务器，GB18030）把 `大区名-服务器名` 精确解析为（大区名, 服务器名），大区名可含 `-`，按已知大区名前缀切分；最后在 `serverlist.txt` 中做唯一的模糊匹配。都只在唯一命中时采用。`launch`、`select` 都可用 `--server` 覆盖本次。2026-11-20 补充：`login_server` 未配置时按分支取默认（`client_launch.default_server`）：外测分支（`test_` 开头的周期分支）用 `模拟15`，trunk 用 `模拟14`，其他分支没有默认值仍报 `need_server`；优先级 `--server` > `login_server` > 分支默认，实际来源写在输出的 `server_source`（`cli`／`config`／`branch_default`）。
 - **客户端类型**：启动前只读客户端目录 `update.ini` 的 `[Setting]`：`Platform = HT` 为互通，`Arch = X64`／`X86` 为 PC。与 `--platform` 不符报 `platform_mismatch`，判断不了报 `platform_unknown`，都不启动、不改 ini。`doctor` 列出每个客户端目录的实际类型。
 - **workspace**：项目根（mhimage）的上一级；其中 `_test/mhimage.wdf` 存在时拒绝启动，由用户处理。
 - **部署**：`install` 可重复执行，`doctor` 列出缺什么和怎么补，`uninstall` 删除。

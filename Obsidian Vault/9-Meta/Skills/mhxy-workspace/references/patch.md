@@ -44,6 +44,35 @@
 
 建模板每次都要用户确认，上一次的确认不延续到下一次；已有模板时打包不需要确认。发起打包前用 `status --recent` 看同一模板有没有 `pending`／`running` 的任务，有就报告进度，不重复发起。网络超时时请求可能已经执行，先 prepare 或 status 查清再决定，不要直接重试。
 
+## 排查打包问题
+
+打包后数据不对、包里缺东西、导表没生效时，到打包机的代码里找原因。打包机代码在 `svn://svn-xyq.gz.netease.com/svn/products/xy1/develop/tools/autopack`，用 `svn cat`／`svn log` 只读查看，不需要检出。**只看不跑**：它会 revert、切分支，并以打包账号提交整个工作目录。打包机导表用的是本分支的 `mhimage/builder`，autopack 里 external 进来的 trunk/builder 不是这次打包用的。下面的文件和函数名以 autopack 当前版本为准，行号会变，按函数名找。
+
+### 流程和关键文件
+
+- `dump_ca.py` 的 `DumpCA`：先更新分支工作副本和 builder，再把 CA 目录 cleanup、revert、up（`ca_manager.CAManager.SyncAndCleanCA` → `svn_access.SvnSyncClean`），然后按导表项逐个导出。
+- `ca_manager.py` 的 `AcquireNewestInfo`：导表项对应的表没有新提交、且上次也导过时会跳过（版本和时间记在打包机的 `conf.ini`）。
+- `ca_builder.py`：
+  - `BUILDRE_ARGS`：导表项编号对应的表、builder、输出文件和参数，打包服务里的导表项编号就是这里的键；
+  - `build_cmd`：拼出导表命令；
+  - `GetCATable`：决定检查哪些表有没有新提交；
+  - `build_cmd_by_xlspath`：从 xls 路径反查导表项编号。
+- `pack_script.py` 的 `PackScript`：开发分支只要选了导表项，就先以 grp.xyqpatch 提交整个工作副本（`svn_access.SvnSubmit`：删掉缺失的文件、`svn add --force`、`svn ci`，日志是“auto commit: 导表数据”），之后才编译 wdf。所以这次导出少了什么，分支上就删掉什么。
+
+### 现象对应查哪里
+
+- **打包后分支数据丢了或被回退**：
+  1. `svn log -v` 查 `data/` 下 grp.xyqpatch 的“auto commit: 导表数据”，大批 `D` 就是信号；
+  2. 对照 `BUILDRE_ARGS`，看是不是选了不带 test 的导表项。同一份数据常有成对的两项写同一个输出文件，如道具表 `0`／`0c`（`--additionalFolder test`）、施法特效 `155`／`155a`（`-addition 1 -branch test`），最后打包的那次说了算；
+  3. 查分支上有没有多个模板：`query_patch_by_template` 的 `message` 里有该分支的打包次数，`package.template_name` 是最新一次打包所用的模板，和查询的模板名不同就说明分支上不止一个模板。
+- **包里没有最新提交**：拿 `prepare` 输出的 `package.patch_info.mhimage.revision` 和自己的提交版本比。`package` 是整个分支最新的一次打包，不一定是你的模板打的；`package.table_config` 是那次打包的导表项。
+- **表没导出或没生效**：看模板的 `tableinfo`（建模板时的输出）和打包记录的 `table_config` 里有没有这个编号；再看 `AcquireNewestInfo` 的跳过条件，以及 `-branch` 参数有没有写（`GetCATable` 没有 `-branch` 时找不到增量目录）。
+- **打包失败**：`patch.py status --job-id <job_id> --raw` 看日志，再到 `PackScript` 里找对应阶段。
+
+### 本地复现（只在排查时用）
+
+把 autopack `svn export` 到临时目录（本机已有检出时直接用），在那里用 Python 3 `import ca_builder`（`-B`，不生成 pyc），`build_cmd(<CA目录>, <编号>)` 拿到和打包机完全一样的导表命令，在本分支 `builder/` 下执行，结果只写进 `data/`，不提交。`builder.py --table` 的输出和打包机不完全一致（例如 `info_perform_effect.py` 的表头路径），要和分支上的导表结果比对时用这个办法。
+
 ## 输出
 
 每个子命令输出一个 JSON 对象，字段固定（不适用的为 null 或空列表）：`action`、`applied`、`branch`（`name`、`script_svn`、`res_svn`）、`template`（`name`、`exists`、地址、`matches_branch`）、`package`（上次打包）、`job`（`tool`、`arguments`、`result` 或任务状态）、`candidates`、`tables`、`next`、`warnings`、`errors`。

@@ -20,6 +20,13 @@ REPOSITORY = "svn://example.test"
 PREFIX = "/products/wzimage/trunk/"
 
 
+def setUpModule():
+    """整个文件都不连接易协作；需要版本的测试自行替换返回值。"""
+    query = patch.object(commit.maintenance, "query_target_version", return_value=None)
+    query.start()
+    unittest.addModuleCleanup(query.stop)
+
+
 class CommitTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="svn commit ")
@@ -150,6 +157,55 @@ class CommitTests(unittest.TestCase):
         self.assertNotIn("error", result)
         self.assertIn("review 记录", result["warnings"][0])
 
+    def submit_periodic(self, version, **options):
+        """在 test_2026_12_22 上提交；version 是工单目标版本名或要抛出的异常。"""
+        url = "svn://example.test/wzimage/branchs/2026_ship/test_2026_12_22"
+        query = patch.object(commit.maintenance, "query_target_version",
+                             **({"side_effect": version} if isinstance(version, Exception) else {"return_value": version}))
+        with patch.dict(globals(), URL=url, PREFIX="/wzimage/branchs/2026_ship/test_2026_12_22/"), query:
+            with patch.object(commit, "run_svn", side_effect=self.fake_svn), \
+                    patch.object(commit, "commit_process", side_effect=self.fake_commit):
+                return commit.submit(self.root, ["a.py", "new.txt"], self.message_file, **options)
+
+    def test_version_mismatch_blocks_preview_and_apply(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result = self.submit_periodic("2026-12-29维护内容", apply=apply)
+                self.assertIs(result["committed"], False)
+                self.assertIn("2026-12-29维护内容", result["error"])
+                self.assertIn("test_2026_12_22", result["error"])
+        self.assertFalse([call for call in self.calls if call[0] in ("add", "commit")])
+
+    def test_version_match_override_and_query_failure(self):
+        result = self.submit_periodic("2026-12-22维护内容", apply=True)
+        self.assertTrue(result["committed"] and result["verified"])
+        self.assertEqual(result["target_version"], "2026-12-22维护内容")
+        self.assertNotIn("warnings", result)
+        result = self.submit_periodic("2026-12-29维护内容", apply=True, allow_version_mismatch=True)
+        self.assertTrue(result["committed"] and result["verified"])
+        self.assertIn("--allow-version-mismatch", result["warnings"][0])
+        result = self.submit_periodic(commit.maintenance.corp_login.LoginError("网络请求失败"), apply=True)
+        self.assertTrue(result["committed"] and result["verified"])
+        self.assertIn("网络请求失败", result["warnings"][0])
+
+    def test_version_check_scope(self):
+        check = commit.maintenance.check
+        ship = "svn://example.test/wzimage/branchs/2026_ship/"
+        with patch.object(commit.maintenance, "query_target_version", return_value="2026-12-29维护内容") as query:
+            for url, message in ((URL, MESSAGE), ("svn://example.test/wzimage/branchs/2026_dev/x", "#1 标题"),
+                                 (ship + "shiwan_2026_12_22", MESSAGE),
+                                 (ship + "test_2026_12_22", "finish #816033 #跟测 bugfix %291271 #W某某 描述")):
+                with self.subTest(url=url, message=message):
+                    self.assertEqual(check(url, message), (None, None))
+            query.assert_not_called()
+            with self.assertRaises(commit.maintenance.VersionMismatch):
+                check(ship + "release2_2026_12_22", MESSAGE)
+            query.assert_called_once_with("844233")
+        for version in (None, "项目研发内容", "长期维护内容"):
+            with self.subTest(version=version), \
+                    patch.object(commit.maintenance, "query_target_version", return_value=version):
+                self.assertEqual(check(ship + "test_2026_12_22", MESSAGE), (version, None))
+
     def test_rejects_unsafe_or_unrelated_paths_without_writes(self):
         for path in (".", "../outside.py", str(self.root / "a.py"), "AGENTS.md", ".mhxy-workspace/cache.json", "data/table.py"):
             with self.subTest(path=path):
@@ -249,15 +305,41 @@ class CommitTests(unittest.TestCase):
         self.assertNotIn("error", result)
         self.assertEqual(result["entries"][0]["changelist"], "feature")
 
-    def test_rejects_files_under_new_unversioned_or_deleted_directories(self):
+    def test_new_directories_are_committed_with_their_listed_files(self):
+        (self.root / "dir" / "sub").mkdir(parents=True)
+        (self.root / "dir" / "sub" / "f.py").write_text("x = 1", encoding="utf-8")
+        self.kinds.update({"dir": "dir", "dir/sub": "dir"})
+        # 已 add 的新目录：只提交，不再 add。
+        self.statuses.update({"dir": {"item": "added", "props": "none"}, "dir/sub": {"item": "added", "props": "none"},
+                              "dir/sub/f.py": {"item": "added", "props": "none"}})
+        result = self.submit(["dir/sub/f.py"], apply=True)
+        self.assertNotIn("error", result)
+        self.assertEqual(result["new_dirs"], ["dir", "dir/sub"])
+        self.assertEqual(self.last_targets, ["dir", "dir/sub", "dir/sub/f.py"])
+        self.assertFalse(any(call[0] == "add" for call in self.calls))
+        # 未纳管的新目录：其下 svn 查不到状态，父目录先于子目录和文件逐个 add。
+        self.calls.clear()
+        self.statuses["dir"] = {"item": "unversioned", "props": "none"}
+        self.statuses.pop("dir/sub")
+        self.statuses.pop("dir/sub/f.py")
+        result = self.submit(["dir/sub/f.py", "a.py"], apply=True)
+        self.assertNotIn("error", result)
+        self.assertEqual(result["will_add"], ["dir", "dir/sub", "dir/sub/f.py"])
+        self.assertEqual([call[-1] for call in self.calls if call[0] == "add"],
+                         ["./dir@", "./dir/sub@", "./dir/sub/f.py@"])
+        self.assertEqual(self.last_targets, ["dir", "dir/sub", "dir/sub/f.py", "a.py"])
+        self.assertFalse(any(call[0] == "status" and call[-1].startswith("./dir/") for call in self.calls))
+
+    def test_rejects_files_under_deleted_replaced_or_propset_directories(self):
         (self.root / "dir").mkdir()
         (self.root / "dir" / "f.py").write_text("x = 1", encoding="utf-8")
         self.statuses["dir/f.py"] = {"item": "added", "props": "none"}
-        for item, expected in (("added", "尚未提交的新目录"), ("unversioned", "未纳入版本控制的目录"),
-                               ("deleted", "目录删除")):
-            with self.subTest(item=item):
+        for status, expected in (({"item": "deleted", "props": "none"}, "目录删除"),
+                                 ({"item": "replaced", "props": "none"}, "replaced"),
+                                 ({"item": "added", "props": "modified"}, "目录属性")):
+            with self.subTest(status=status):
                 self.calls.clear()
-                self.statuses["dir"] = {"item": item, "props": "none"}
+                self.statuses["dir"] = status
                 result = self.submit(["dir/f.py"], apply=True)
                 self.assertIn(expected, result["error"])
                 self.assertIs(result["committed"], False)
@@ -347,18 +429,27 @@ class LocalRepositoryTests(unittest.TestCase):
             after = ET.fromstring(subprocess.run(["svn", "status", "--xml", "--non-interactive"], cwd=root, check=True, capture_output=True).stdout)
             self.assertEqual([entry.get("path") for entry in after.findall(".//entry")], ["unrelated.py"])
 
-            # 新目录中的文件：预览即拒绝，不再等到 --apply 时 E200009 失败。
+            # 新目录随清单中的文件一起提交：已 add 的和未纳管的嵌套目录都行，目录里没列出的文件不带上。
             svn = lambda *args: subprocess.run(["svn", *args, "--non-interactive"], cwd=root, check=True, capture_output=True)
             (root / "newdir").mkdir()
             (root / "newdir" / "f.py").write_text("x = 1", encoding="utf-8")
-            (root / "plain").mkdir()
-            (root / "plain" / "g.py").write_text("x = 1", encoding="utf-8")
-            svn("add", "newdir")
-            for path, expected in (("newdir/f.py", "尚未提交的新目录"), ("plain/g.py", "未纳入版本控制的目录")):
-                with self.subTest(path=path):
-                    rejected = commit.submit(root, [path], message_file, apply=True)
-                    self.assertIn(expected, rejected["error"])
-                    self.assertIs(rejected["committed"], False)
+            (root / "plain" / "sub").mkdir(parents=True)
+            (root / "plain" / "sub" / "g.py").write_text("x = 1", encoding="utf-8")
+            (root / "plain" / "skip.txt").write_text("x", encoding="utf-8")
+            svn("add", "--depth", "empty", "newdir")
+            result = commit.submit(root, ["newdir/f.py", "plain/sub/g.py"], message_file, apply=True)
+            self.assertNotIn("error", result, result)
+            self.assertTrue(result["verified"], result)
+            self.assertEqual(result["new_dirs"], ["newdir", "plain", "plain/sub"])
+            left = ET.fromstring(svn("status", "--xml").stdout)
+            self.assertEqual(sorted(entry.get("path").replace("\\", "/") for entry in left.findall(".//entry")),
+                             ["plain/skip.txt", "unrelated.py"])
+            # 已删除的上级目录仍交给用户。
+            svn("delete", "newdir")
+            rejected = commit.submit(root, ["newdir/f.py"], message_file, apply=True)
+            self.assertIn("error", rejected)
+            self.assertIs(rejected["committed"], False)
+            svn("revert", "--depth", "infinity", "newdir")
 
             # ignore-on-commit 中的文件不能被显式路径带进提交。
             svn("changelist", "ignore-on-commit", "unrelated.py")
@@ -375,6 +466,45 @@ class LocalRepositoryTests(unittest.TestCase):
             stale = commit.submit(root, ["unrelated.py"], message_file, apply=True)
             self.assertIs(stale["committed"], False, stale)
             self.assertIn("E155011", stale["error"])
+
+
+@svn_fixture.requires_svn
+class PrefabTests(unittest.TestCase):
+    """资源工作副本 _test：只接受 ui/、ui_ht/ 下的 prefab，说明不带 finish。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="svn-prefab-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        repository = svn_fixture.Repository(self.base)
+        repository.import_tree({"readme.txt": "x"}, "xyq-res/xyq/xyq_test")
+        self.root = repository.checkout("xyq-res/xyq/xyq_test", self.base / "_test")
+        (self.root / "ui").mkdir()
+        for name in ("a.mhprefab", "other.mhprefab", "b.png"):
+            (self.root / "ui" / name).write_text("{}", encoding="utf-8")
+        self.message = self.base / "message.txt"
+        self.message.write_text("#905514 光效修复：调整坐标", encoding="utf-8")
+
+    def test_commits_listed_prefab_only(self):
+        result = commit.submit(self.root, ["ui/a.mhprefab"], self.message, apply=True)
+        self.assertNotIn("error", result, result)
+        self.assertTrue(result["verified"])
+        self.assertEqual((result["branch"]["kind"], result["new_dirs"]), ("资源目录", ["ui"]))
+        left = svn_fixture.svn("status", cwd=self.root).stdout.decode()
+        self.assertIn("other.mhprefab", left)
+        self.assertNotIn("a.mhprefab", left)
+
+    def test_rejects_other_files_and_finish(self):
+        self.assertIn(".mhprefab", commit.submit(self.root, ["ui/b.png"], self.message)["error"])
+        self.message.write_text("finish #905514 光效修复：调整坐标", encoding="utf-8")
+        self.assertIn("不加 finish", commit.submit(self.root, ["ui/a.mhprefab"], self.message)["error"])
+
+    def test_resource_urls(self):
+        for url in ("svn://h/xyq-res/xyq/xyq_release2", "svn://h/svn/products/xy1/share/patch/branchs/2026_dev/wzw_x/_test"):
+            self.assertEqual(commit.branch_kind(url), "资源目录")
+        for url in ("svn://h/xyq-res/xyq/branches/xyq_all_res", "svn://h/share/patch/branchs/2026_dev/wzw_x/_testhd"):
+            with self.assertRaises(ValueError):
+                commit.branch_kind(url)
 
 
 if __name__ == "__main__":

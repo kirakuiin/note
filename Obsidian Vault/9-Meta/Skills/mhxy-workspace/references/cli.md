@@ -41,11 +41,13 @@
 ```
 
 - 执行者优先把用例写成 JSON 用例文件，用 game-debugging.md「用例执行器」一次跑完，出问题时排查用例或报告缺陷；`instructions` 里写明这一点。
+- `instructions` 写成按顺序的步骤，先执行、后调查：有已有用例时第一步就是给出完整命令直接跑；写明“不做什么”和跑完就返回的条件。test 任务只验证行为，不夹带需要读代码才能回答的调查题；这类问题先在主会话或单独的 investigate 任务里查清，查不清就写进结果的 `unverified`。
 - 委派前主会话先 `case_runner.py search`（按工单号、被测文件或 `--changed`）查已有用例，`instructions` 里列出命中的用例文件路径（和 spec 路径），要求执行者先跑这些，有缺口再在原文件补或在同目录加文件，不重写；新用例写好归属字段、放进 `.mhxy-workspace/cases/<工单号或功能名>/`。没有命中时写明“没有已有用例”。
 - 执行器直连 mh-game-mcp HTTP，不经过 `mcp_tools`；`mcp_tools` 只列执行者排查时需要直接调用的工具。
 
 - 设备按 game-debugging.md「选择设备」由主会话用 `client_launch.py select` 自动确定（没有合适的在线设备时会自动启动客户端），不需要用户确认。一个 test 任务只对应一台设备；PC 和互通都要测时分成两个任务。
-- `mcp_tools` 按计划列出实际要用的工具，不照抄示例；其他 MCP 一律不接入。
+- `mcp_tools` 按计划列出实际要用的工具，不照抄示例；其他 MCP 一律不接入。要执行 GM 指令或可能需要造测试条件的 test 任务，默认带上 `search_chat_cmd`。
+- 测试条件不满足（门派、技能、道具、锦衣栏等）时，`instructions` 写“先用 `search_chat_cmd` 查指令补齐，查不到再停下返回”，不要写成“停下、不要改号或改门派”。测试账号的角色数据可以随意修改（见 game-debugging.md「找到并调用工具」），改门派、技能、道具这类指令视为已授权，不必逐条列进任务。
 - `write_dirs` 必须是 `.mhxy-workspace/` 内的子目录，不能经过链接。执行者可写测试和 Mock 脚本，不改业务源码；发现业务缺陷、需要改变测试目标或 Mock 方案、状态不明或无法恢复时停止并返回证据。
 - 执行者不能写 `.mhxy-workspace/tracking.json`。覆盖率跑测的本地登记由主会话按结果完成，任务要返回的内容见 [coverage.md](coverage.md)「跑测流程」第 2 步。
 
@@ -72,7 +74,7 @@
 
 ## Claude 主会话
 
-用本 skill 的 `scripts/codex_cli.py`，需要 Python 3.11+（标准库 `tomllib`）和已安装的 Codex CLI。默认模型 `gemini-4-argon`、推理强度 `high`（2026-11-02 review 基准：效果与 deepseek-flash max 持平、耗时约 40%、输出 token 约 1/9；同模型 medium 曾两次未输出结构化结果，不要用）；需要深挖时可指定 `--model deepseek-flash --effort max`。`start` 可用 `--model`、`--effort` 指定其他模型和强度。
+用本 skill 的 `scripts/codex_cli.py`，需要 Python 3.11+（标准库 `tomllib`）和已安装的 Codex CLI。默认模型和推理强度按任务类型：review 用 `gpt-6.3-astra` + `medium`（用户 2026-12-17 指定）；investigate、test 用 `gemini-4-neon` + `high`（用户 2026-12-22 指定）。`gemini-4-carbon` 当时上游不稳定、慢数倍，不用；需要深挖时可指定 `--model deepseek-flash --effort max`。`start` 可用 `--model`、`--effort` 指定其他模型和强度。
 
 ```text
 python -X utf8 "<skill>/scripts/codex_cli.py" start --root "<项目>" --kind <investigate|review|test> --task-file "<任务.json>" [--resume "<上一轮 review 任务目录>"] [--model <模型>] [--effort <强度>]

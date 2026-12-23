@@ -46,6 +46,17 @@ class QueryError(corp_login.LoginError):
 
 
 RestrictedRedirects = corp_login.redirect_handler(SITE)
+# 本站附件（/attachments/<id>/<名>）会 302 到这个网易内部对象存储的签名地址（2026-11-24 实测：
+# hfc14-attachment17.s3.nie.netease.com）。只放行这个后缀，且取图时不带登录 Cookie。
+ATTACHMENT_STORE = ".s3.nie.netease.com"
+
+
+class StoreRedirect(Exception):
+    """本站附件跳到对象存储：带出签名地址，由调用方用无凭据会话下载。地址含签名，不要打印。"""
+
+    def __init__(self, url):
+        super().__init__("附件跳转到对象存储")
+        self.url = url
 
 
 class Client:
@@ -119,24 +130,46 @@ class Client:
         if target.scheme != "https" or not target.netloc or target.username or target.password:
             raise QueryError("图片地址必须是无内嵌凭据的 HTTPS 地址")
 
+        on_site = target.netloc == urlsplit(SITE).netloc
+
         class ImageRedirects(HTTPRedirectHandler):
-            """图片重定向仅允许同源 HTTPS，避免转发认证信息。"""
+            """图片重定向仅允许同源 HTTPS，避免转发认证信息。
+
+            例外：本站附件会跳到网易内部对象存储的签名地址（ATTACHMENT_STORE）。这种跳转不在带 Cookie 的
+            会话里跟，而是抛出 StoreRedirect，由 image() 用无凭据会话另取。"""
 
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 destination = urlsplit(newurl)
-                if (destination.scheme, destination.netloc) != (target.scheme, target.netloc):
-                    raise QueryError("图片发生跨站重定向，未下载")
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
+                if (destination.scheme, destination.netloc) == (target.scheme, target.netloc):
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+                if (on_site and destination.scheme == "https" and not destination.username
+                        and not destination.password and destination.port in (None, 443)
+                        and (destination.hostname or "").endswith(ATTACHMENT_STORE)):
+                    raise StoreRedirect(newurl)
+                raise QueryError("图片发生跨站重定向，未下载")
+
+        class NoRedirects(HTTPRedirectHandler):
+            """对象存储的签名地址应直接给出图片，不再跟任何跳转。"""
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise QueryError("图片发生跨站重定向，未下载")
 
         handlers = [ImageRedirects()]
-        if target.netloc == urlsplit(SITE).netloc:
+        if on_site:
             for handler in self.opener.handlers:
                 if isinstance(handler, HTTPCookieProcessor):
                     handlers.append(HTTPCookieProcessor(handler.cookiejar))
         opener = build_opener(*handlers)
+        # 只写 image/* 时本站附件接口返回 406，所以带上 */* 兜底；是不是图片由下面按内容判断。
+        accept = {"Accept": "image/*,*/*;q=0.8"}
         try:
-            with opener.open(Request(url, headers={"Accept": "image/*"}), timeout=self.timeout) as response:
-                data = response.read(32 * 1024 * 1024 + 1)
+            try:
+                with opener.open(Request(url, headers=accept), timeout=self.timeout) as response:
+                    data = response.read(32 * 1024 * 1024 + 1)
+            except StoreRedirect as moved:
+                with build_opener(NoRedirects()).open(Request(moved.url, headers=accept),
+                                                      timeout=self.timeout) as response:
+                    data = response.read(32 * 1024 * 1024 + 1)
             if len(data) > 32 * 1024 * 1024:
                 raise QueryError("图片超过 32 MiB，未保存")
             extension = image_extension(data)

@@ -225,6 +225,12 @@ def validate_config(config, keys, label):
                                       or any(c in value for c in "\r\n\x00\"")):
                 raise WorkspaceError(f"{label} 的 login_server 必须是单行服务器名或 null")
             continue
+        if key == "skill_libraries":
+            parts = [part.strip() for part in value.split(";")] if isinstance(value, str) else None
+            if value is not None and (not parts or not all(parts) or any(c in value for c in "\r\n\x00")
+                                      or not all(Path(part).is_absolute() for part in parts)):
+                raise WorkspaceError(f"{label} 的 skill_libraries 必须是用分号隔开的绝对路径或 null")
+            continue
         if key == "patch_template":
             if value is not None and not valid_patch_template(value):
                 raise WorkspaceError(f"{label} 的 patch_template 必须是 1–64 字符的单行模板名或 null")
@@ -1419,13 +1425,76 @@ def clean(root_arg, global_arg, apply=False):
     return {"action": "clean", "applied": apply, "target": str(personal), "entries": entries}
 
 
+def skill_libraries(config):
+    """配置 skill_libraries：用分号隔开的技能库目录，按顺序优先；未配置时为空列表。"""
+    value = config.get("skill_libraries")
+    return [Path(part.strip()) for part in value.split(";") if part.strip()] if value else []
+
+
+def skill_front_matter(path):
+    """读 SKILL.md 开头的 name 和 description（支持 | 和 > 多行写法）；读不到时返回空字符串。"""
+    data = read_bytes(path)
+    text = data.decode("utf-8-sig", errors="replace") if data else ""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return "", ""
+    fields, key = {}, None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        found = re.match(r"([A-Za-z_-]+):\s*(.*)$", line)
+        if found and not line[:1].isspace():
+            key, value = found[1], found[2].strip()
+            fields[key] = "" if value in ("|", ">", "|-", ">-", "|+", ">+") else value.strip("\"'")
+        elif key and line.strip():
+            fields[key] = (fields[key] + " " + line.strip()).strip()
+    return fields.get("name", ""), fields.get("description", "")
+
+
+def find_skills(root_arg, global_arg, words, limit=10):
+    """在技能库里找用户点名的技能：目录名或 name 完全一致优先，其次名字包含，最后名字或描述包含全部关键词。
+
+    只读：只列出 SKILL.md 的位置和描述，不安装、不复制。
+    """
+    words = [w.strip() for w in words if w and w.strip()]
+    if not words:
+        raise WorkspaceError("skill-find 需要 --skill 给出技能名或关键词")
+    libraries = skill_libraries(load_config(root_arg, global_arg))
+    if not libraries:
+        raise WorkspaceError('没有配置技能库：用 workspace.py config --set-global "skill_libraries=<目录;目录>" --apply 设置')
+    norm = lambda text: re.sub(r"[\s_\-]+", "", str(text).lower())
+    query = norm("".join(words))
+    found, missing = [], []
+    for order, library in enumerate(libraries):
+        if not library.is_dir():
+            missing.append(str(library))
+            continue
+        for folder in sorted(p for p in library.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()):
+            name, description = skill_front_matter(folder / "SKILL.md")
+            names = {norm(folder.name), norm(name)} - {""}
+            haystack = norm(f"{folder.name} {name} {description}")
+            if query in names:
+                rank, how = 0, "名字一致"
+            elif any(query in n for n in names):
+                rank, how = 1, "名字包含"
+            elif all(norm(w) in haystack for w in words):
+                rank, how = 2, "描述包含关键词"
+            else:
+                continue
+            found.append((rank, order, folder.name, {
+                "name": name or folder.name, "dir": str(folder), "skill_md": str(folder / "SKILL.md"),
+                "match": how, "description": description[:200]}))
+    found.sort(key=lambda item: item[:3])
+    return {"action": "skill-find", "libraries": [str(p) for p in libraries], "missing_libraries": missing,
+            "matches": [item[3] for item in found[:limit]], "total": len(found)}
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("sync", "context", "index", "clean", "coverage-task", "config",
-                                           "show-config", "track", "untrack", "login-account"))
+                                           "show-config", "track", "untrack", "login-account", "skill-find"))
     parser.add_argument("--account", help="login-account：游戏账号；新增或更新时隐藏输入密码")
     parser.add_argument("--remove-account", action="store_true", help="login-account：从账号池移除 --account")
     parser.add_argument("--query", action="append", default=[], help="index：按关键词过滤，可重复，全部命中")
@@ -1435,6 +1504,7 @@ def main():
                         help="context／index：由 Claude Code hook 调用（context 输出注入格式，index 从 stdin 读取写入事件）")
     parser.add_argument("--no-entry-update", action="store_true",
                         help="context：入口文件的受管区段落后于 skill 时本次不自动更新")
+    parser.add_argument("--skill", action="append", default=[], help="skill-find：技能名或关键词，可重复")
     parser.add_argument("--issue-id", action="append", default=[])
     parser.add_argument("--replace", action="store_true", help="替换追踪列表；默认追加")
     parser.add_argument("--prompt-password", action="store_true")
@@ -1459,6 +1529,8 @@ def main():
             raise WorkspaceError("--prompt-password 仅用于 config")
         if args.action != "login-account" and (args.account or args.remove_account):
             raise WorkspaceError("--account、--remove-account 仅用于 login-account")
+        if args.skill and args.action != "skill-find":
+            raise WorkspaceError("--skill 仅用于 skill-find")
         if args.action == "config" and args.set_local and (args.set_global or args.prompt_password):
             raise WorkspaceError("config 的 --set-local 不能与 --set-global、--prompt-password 同时使用")
         if (args.query or args.add or args.remove) and args.action != "index":
@@ -1489,6 +1561,8 @@ def main():
             return 0
         if args.action == "context":
             result = context(args.root, args.global_config, entry_update=not args.no_entry_update)
+        elif args.action == "skill-find":
+            result = find_skills(args.root, args.global_config, args.skill)
         elif args.action == "index":
             result = query_index(args.root, args.global_config, args.query, args.add, args.remove)
         elif args.action == "sync":

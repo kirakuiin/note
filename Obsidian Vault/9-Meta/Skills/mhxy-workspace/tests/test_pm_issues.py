@@ -306,6 +306,40 @@ class IssueTests(unittest.TestCase):
             with self.assertRaises(p.QueryError):
                 client.image(p.SITE + "/pic")
 
+    def test_site_attachment_follows_store_redirect_without_cookies(self):
+        """本站附件跳到对象存储：带 Cookie 的会话不跟，改用无凭据会话取签名地址；其他站点和其他目标照旧拒绝。"""
+        client = p.Client()
+        store = "https://bucket-1.s3.nie.netease.com/shot.png?sign=secret"
+        site, plain = Mock(), Mock()
+        site.open.side_effect = p.StoreRedirect(store)
+        plain.open.return_value = io.BytesIO(PNG)
+        with patch.object(p, "build_opener", side_effect=[site, plain]) as build:
+            self.assertEqual(client.image(p.SITE + "/attachments/1/shot.png"), (PNG, ".png"))
+        first, second = build.call_args_list
+        self.assertTrue(any(isinstance(h, HTTPCookieProcessor) for h in first.args))
+        self.assertFalse(any(isinstance(h, HTTPCookieProcessor) for h in second.args))   # 存储那一跳不带 Cookie
+        self.assertEqual(plain.open.call_args.args[0].full_url, store)
+        self.assertIn("*/*", site.open.call_args.args[0].get_header("Accept"))           # 只写 image/* 会被 406
+        with self.assertRaises(p.QueryError):                                            # 存储不能再跳
+            second.args[0].redirect_request(Request(store), None, 302, "r", {}, "https://other.example.test/x")
+        redirect = first.args[0].redirect_request
+        request = Request(p.SITE + "/attachments/1/shot.png")
+        with self.assertRaises(p.StoreRedirect):
+            redirect(request, None, 302, "r", {}, store)
+        for bad in ("http://bucket-1.s3.nie.netease.com/x.png", "https://s3.nie.netease.com.evil.test/x.png",
+                    "https://u:p@bucket-1.s3.nie.netease.com/x.png", "https://bucket-1.s3.nie.netease.com:8443/x.png",
+                    "https://other.example.test/x.png"):
+            with self.assertRaises(p.QueryError, msg=bad):
+                redirect(request, None, 302, "r", {}, bad)
+        # 站外图片即使跳到这个存储也不跟
+        outside = Mock()
+        outside.open.return_value = io.BytesIO(PNG)
+        with patch.object(p, "build_opener", return_value=outside) as build:
+            client.image("https://images.example.test/pic")
+            with self.assertRaises(p.QueryError):
+                build.call_args.args[0].redirect_request(Request("https://images.example.test/pic"), None, 302, "r",
+                                                         {}, store)
+
 
 if __name__ == "__main__":
     unittest.main()

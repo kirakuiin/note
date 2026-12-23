@@ -136,6 +136,8 @@ CATALOG = {"models": [
     {"slug": "gpt-6.1-sol", "default_reasoning_level": "high",
      "supported_reasoning_levels": [{"effort": "high"}, {"effort": "xhigh"}]},
     {"slug": "gemini-4-argon", "default_reasoning_level": "medium",
+     "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]},
+    {"slug": "gemini-4-neon", "default_reasoning_level": "medium",
      "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]}]}
 
 
@@ -160,6 +162,16 @@ def test_pick_model_validates_against_catalog(tmp_path):
         c.pick_model("nope", None, config)
     with pytest.raises(ValueError, match="不支持推理强度"):
         c.pick_model("gemini-4-argon", "high", config)
+
+
+def test_pick_model_default_depends_on_kind():
+    assert c.pick_model(None, None, {}, kind="test") == ("gemini-4-neon", c.EFFORT)
+    assert c.pick_model(None, None, {}, kind="review") == ("gpt-6.3-astra", "medium")
+    assert c.pick_model(None, None, {}, kind="investigate") == (c.MODEL, c.EFFORT)
+    # 显式指定优先于类型默认值；换了模型就不用该类型的默认强度。
+    assert c.pick_model("gemini-4-argon", None, {}, kind="test") == ("gemini-4-argon", c.EFFORT)
+    assert c.pick_model("gemini-4-neon", None, {}, kind="review") == ("gemini-4-neon", c.EFFORT)
+    assert c.pick_model(None, "high", {}, kind="review") == ("gpt-6.3-astra", "high")
 
 
 def test_pick_model_resume_inherits_previous(tmp_path):
@@ -245,7 +257,8 @@ def test_start_resume_records_session(tmp_path):
         job = Path(c.start(root, "review", task, previous)["job"])
     state = c.read_json(job / "state.json")
     assert state["resume_session"] == "S" and state["kind"] == "review"
-    assert (state["model"], state["effort"]) == (c.MODEL, c.EFFORT)
+    # 上一轮没记模型时用 review 的默认模型和强度。
+    assert (state["model"], state["effort"]) == c.KIND_DEFAULTS["review"]
 
 
 def test_start_records_chosen_model(tmp_path):

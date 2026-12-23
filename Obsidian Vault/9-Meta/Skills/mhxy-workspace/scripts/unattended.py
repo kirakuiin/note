@@ -21,7 +21,10 @@ status 为“待提交”时，改动文件、提交说明、自检结果和报�
   （约定见 references/task-tracking.md「更新工单」），调用方原样转成 pm_update.py 的参数；
   ai_level 在给了状态时默认“L4 - 全自主Agent”；
 - bug_note：popo 工单（工单号 popo-<提单平台单号>）必有、其他工单没有，调用方写到 bug 单上的备注
-  （不超过 20 字，一行）。
+  （不超过 20 字，一行）；
+- evidence：待提交必有，取自处理报告里核对过的修复后证据（kind、note、videos、images、passed_cases，
+  见 report.py 的 --evidence），调用方据此决定能不能给用户发提交确认；
+- review：待提交必有，Codex review 的轮数 rounds，没做时为 0 并在 note 写明为什么不需要，调用方显示给用户。
 """
 import argparse
 from datetime import datetime
@@ -32,6 +35,9 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import precommit  # noqa: E402
+import report  # noqa: E402
+import resources  # noqa: E402
 import workspace  # noqa: E402
 
 DIRECTORY = "unattended"  # 个人目录下的结果目录，每个工单一个子目录。
@@ -41,7 +47,10 @@ STATUSES = (READY, "需要你处理", "放弃", WAITING)
 FIELDS = ("issue_id", "status", "reason", "changed_files", "commit_message", "self_check", "report_path",
           "branch", "written_at")
 WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD = "waiting_for", "candidates", "pm_update", "bug_note"
-OPTIONAL = (WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD)  # 可选字段，只能按这个顺序排在固定字段之后。
+EVIDENCE_FIELD, REVIEW_FIELD = "evidence", "review"
+REVIEW_ROUNDS_MAX = 3   # 见 code-review.md「收敛条件」
+# 可选字段，只能按这个顺序排在固定字段之后。
+OPTIONAL = (WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD, EVIDENCE_FIELD, REVIEW_FIELD)
 BUG_NOTE_MAX = 20   # popo 工单备注正文的字数上限（用户 2026-11-12 定）
 PM_KEYS = ("status", "status_from", "ai_level", "hours", "activity", "comments")
 DEFAULT_AI_LEVEL = "L4 - 全自主Agent"   # 无人值守会话的工单一律 L4（用户 2026-11-12 定，见 task-tracking.md「更新工单」）
@@ -158,6 +167,52 @@ def validate(result):
         raise ResultError("状态为待提交时必须提供：" + "、".join(missing))
 
 
+def report_evidence(root, report_path, issue_id, files):
+    """从处理报告取核对过的修复后证据；报告不是这张单的、没核对过证据、生成后又改了文件时报错。"""
+    path = Path(report_path).parent / report.DATA_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        built = path.stat().st_mtime
+    except (OSError, ValueError) as error:
+        raise ResultError(f"报告不是 report.py build 生成的：{path}：{error}") from None
+    if data.get("issue_id") != issue_id:
+        raise ResultError(f"报告是工单 {data.get('issue_id')} 的，不是 {issue_id} 的")
+    if not data.get("evidence"):
+        raise ResultError("报告没有核对过修复后的证据：report.py build 要带 --evidence，且 --status 是待提交")
+    shown = [item["path"] for item in data.get("changes", [])]      # 新目录只列目录本身，以 / 结尾
+    if not all(any(name == path or path.endswith("/") and name.startswith(path) for path in shown) for name in files):
+        raise ResultError("报告里没有包含全部改动文件，请重新生成报告")
+    if report.last_change(root, files) > built:
+        raise ResultError("生成报告之后又改了文件，请重新自检并生成报告")
+    return data["evidence"]
+
+
+def review_record(root, files, rounds, skip):
+    """核对 review 的交代：做过的要有通过时的指纹且之后没再改，没做的要写原因；只改 prefab 的不需要。"""
+    if all(name.startswith(resources.PREFIX) for name in files):
+        return {"rounds": 0, "note": "只改了界面文件（prefab）"}
+    skip = (skip or "").strip()
+    if (rounds is None) == (not skip):
+        raise ResultError("待提交必须交代 Codex review：做过的用 --review-rounds 给出轮数，"
+                          "按 code-review.md 不需要的用 --review-skip 写明原因，两者只能给一个")
+    if rounds is None:
+        if re.search(r"[\r\n]", skip):
+            raise ResultError("--review-skip 要写成一行")
+        return {"rounds": 0, "note": skip}
+    if not 1 <= rounds <= REVIEW_ROUNDS_MAX:
+        raise ResultError(f"--review-rounds 只能是 1 到 {REVIEW_ROUNDS_MAX}")
+    try:
+        marked_at, changed, warnings = precommit.review_delta(root, precommit.svn_status(root))
+    except precommit.PrecheckError as error:
+        raise ResultError(f"无法核对 review 记录：{error}") from None
+    if marked_at is None:
+        raise ResultError("；".join(warnings) or "没有 review 通过的记录：通过后要运行 precommit.py --mark-reviewed")
+    stale = [name for name in changed if any(name == path or name.startswith(path + "/") for path in files)]
+    if stale:
+        raise ResultError("这些文件在 review 通过之后又改过，要补增量 review 并重新记录：" + "、".join(stale[:5]))
+    return {"rounds": rounds, "note": ""}
+
+
 def result_path(personal, issue_id):
     path = personal / DIRECTORY / issue_id / RESULT_FILE
     workspace.no_links(path)
@@ -171,22 +226,27 @@ def write_result(args):
     files = []
     for value in args.file:
         relative = str(value).replace("\\", "/").strip("/")
-        if not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+        if relative.startswith(resources.PREFIX):   # 资源工作副本里的 prefab
+            try:
+                resources.split([relative])
+            except ValueError as error:
+                raise ResultError(str(error)) from None
+        elif not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
             raise ResultError(f"改动文件要写相对项目根目录的路径：{value}")
         if relative not in files:
             files.append(relative)
-    report = ""
+    report_file = ""
     if args.report:
         report_path = Path(args.report) if Path(args.report).is_absolute() else root / args.report
         if report_path.is_dir():
             report_path = report_path / "index.html"
         if not report_path.is_file():
             raise ResultError(f"报告不存在：{report_path}")
-        report = str(report_path)
+        report_file = str(report_path)
     result = dict(zip(FIELDS, (
         args.issue_id, args.status, text_argument(args.reason, args.reason_file, "原因"), files,
         text_argument(args.message, args.message_file, "提交说明"),
-        text_argument(args.self_check, args.self_check_file, "自检结果"), report,
+        text_argument(args.self_check, args.self_check_file, "自检结果"), report_file,
         workspace.svn_branch(root), datetime.now().astimezone().isoformat(timespec="seconds"))))
     if args.waiting_for is not None:
         result[WAIT_FIELD] = args.waiting_for.strip().lstrip("#")
@@ -200,6 +260,9 @@ def write_result(args):
     if args.bug_note is not None:
         result[BUG_FIELD] = args.bug_note.strip()
     validate(result)
+    if args.status == READY:
+        result[EVIDENCE_FIELD] = report_evidence(root, report_file, args.issue_id, files)
+        result[REVIEW_FIELD] = review_record(root, files, args.review_rounds, args.review_skip)
     path = result_path(personal, args.issue_id)
     workspace.apply_changes([(path, workspace.read_bytes(path), workspace.json_bytes(result))])
     return {"action": "unattended-result", "path": str(path), "result": result}
@@ -232,12 +295,14 @@ def main(argv=None):
     writer.add_argument("--status", required=True, help="、".join(STATUSES))
     writer.add_argument("--reason")
     writer.add_argument("--reason-file")
-    writer.add_argument("--file", action="append", default=[], help="改动文件（相对项目根目录），可重复")
+    writer.add_argument("--file", action="append", default=[], help="改动文件（相对项目根目录；prefab 写 ../_test/ui/….mhprefab），可重复")
     writer.add_argument("--message", help="拟定的提交说明")
     writer.add_argument("--message-file")
     writer.add_argument("--self-check", help="自检结果（提交前自检和真机自检的结论）")
     writer.add_argument("--self-check-file")
     writer.add_argument("--report", help="处理报告的目录或 index.html")
+    writer.add_argument("--review-rounds", type=int, help="Codex review 做了几轮后通过；待提交时和 --review-skip 二选一")
+    writer.add_argument("--review-skip", help="不需要 review 的原因（一行，会显示给用户）；只改 prefab 时两个都不用给")
     writer.add_argument("--waiting-for", help=f"状态为{WAITING}时必填：占用要改的文件的工单号")
     writer.add_argument("--candidates-file",
                         help="候选原语：test 结果 JSON（取其 candidates）或 candidates 列表本身；没有候选原语时不给")

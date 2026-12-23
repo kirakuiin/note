@@ -10,6 +10,7 @@
 供 commit 补版本号后重新渲染。只读 SVN（status、diff），不修改工作副本。
 """
 import argparse
+import difflib
 from datetime import datetime
 import html
 import json
@@ -22,6 +23,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import case_store  # noqa: E402
 import precommit  # noqa: E402
+import resources  # noqa: E402
 import workspace  # noqa: E402
 
 REPORTS = "reports"  # 个人目录下的报告目录，每个工单一个子目录。
@@ -31,6 +33,10 @@ COMMITTED = "已提交"  # 只由 commit 设置
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 VIDEO_SUFFIXES = (".mp4", ".webm")
 CASE_REPORTS = Path(workspace.DIRECTORY) / "cases" / "reports"  # 见 case_runner.REPORT_DIR
+# 修复后的证据（用户 2026-12-23 定，见 references/unattended.md「修复后的证据」）：类型 → 要求
+EVIDENCE = {"录屏": "画面上看得到变化的（界面、动效、操作），至少一段修复后的录屏",
+            "截图": "其他能看到结果的，至少一张修复后的截图或一段录屏",
+            "用例": "画面上看不出来的（如纯报错），至少一份通过的真机用例报告"}
 CASE_DIR = "cases"  # 报告文件夹里存放用例文件的子目录
 DIFF_LINE_LIMIT = 3000  # 单个文件 diff 最多保留的行数，超出截断并注明。
 NEW_FILE_BYTES = 200_000  # 未纳管的新文件超过这个大小不内嵌内容。
@@ -79,14 +85,61 @@ def clip_lines(text):
     return "\n".join(lines[:DIFF_LINE_LIMIT]), True
 
 
+def resource_changes(root, wanted):
+    """收集 --path 列出的 prefab 改动（wanted 相对 _test）。
+
+    _test 里只放本分支改过的资源，第一次改的 prefab 是新文件，整份内容没法看：与全服资源的同名文件对照出 diff。
+    """
+    if not wanted:
+        return []
+    base = resources.working_copy(root)
+    if base is None:
+        raise ReportError(f"{root.parent / '_test'} 不是 SVN 工作副本，没有可提交的资源改动")
+    changes = []
+    for relative in wanted:
+        if not (base / relative).is_file():
+            raise ReportError(f"资源文件不存在：{resources.PREFIX}{relative}")
+        shown = resources.PREFIX + relative
+        try:
+            entries = precommit.svn_status(base)
+            item = next((e["item"] for e in entries if e["path"] == relative), None)
+            parents = {e["path"].rstrip("/") for e in entries if e["item"] == "unversioned"}
+            new = item in ("unversioned", "added") or any(relative.startswith(p + "/") for p in parents)
+            if not new and item is None:
+                raise ReportError(f"资源文件没有本地改动：{shown}")
+            if new:
+                try:
+                    old = precommit.decode_output(precommit.run_svn(base, "cat", f"{resources.BASE_URL}/{relative}@"))
+                except precommit.PrecheckError:
+                    old = ""
+                now = precommit.decode_output((base / relative).read_bytes())
+                raw = "\n".join(difflib.unified_diff(old.splitlines(), now.splitlines(), "全服资源", "本次修改",
+                                                     lineterm=""))
+                state = "新增（与全服资源对照）" if old else "新增（全服资源里没有）"
+            else:
+                raw = precommit.decode_output(precommit.run_svn(base, "diff", relative + "@" if "@" in relative else relative))
+                state = "修改"
+        except precommit.PrecheckError as error:
+            raise ReportError(f"无法收集资源改动：{shown}：{error}") from None
+        body, truncated = clip_lines(raw.replace("\r\n", "\n").strip("\n"))
+        changes.append({"path": shown, "state": state, "diff": body, "truncated": truncated})
+    return changes
+
+
 def collect_changes(root, only=()):
     """收集待提交的改动：[{"path", "state", "diff", "truncated"}]，以及提交前自检的结论。
 
     范围与 precommit 一致（不含本地辅助文件、导表数据和 ignore-on-commit 中的改动），另加未纳管的文件
-    （新文件以整份内容作为 diff）。only 不为空时只保留其中列出的路径。
+    （新文件以整份内容作为 diff）。only 不为空时只保留其中列出的路径；prefab 改动只在 only 里列出时收集。
     """
     entries = precommit.svn_status(root)
-    wanted = {str(item).replace("\\", "/").strip("/") for item in only}
+    try:
+        code, prefabs = resources.split(only)
+    except ValueError as error:
+        raise ReportError(str(error)) from None
+    wanted = {item.strip("/") for item in code}
+    if prefabs and not wanted:
+        return resource_changes(root, prefabs), {"blocking": [], "warnings": []}
     changes = []
     for entry in sorted(entries, key=lambda item: item["path"]):
         path, item = entry["path"], entry["item"]
@@ -123,7 +176,7 @@ def collect_changes(root, only=()):
     blocking, warnings, _ = precommit.check_sources(root, precommit.source_files(root, entries))
     precheck = {"blocking": classified["blocking"] + blocking,
                 "warnings": warnings + precommit.check_leftovers(root, entries)}
-    return changes, precheck
+    return changes + resource_changes(root, prefabs), precheck
 
 
 def resolve_case_reports(root, values):
@@ -414,8 +467,10 @@ def render_page(data):
         check.append("<h3>补充说明</h3>" + render_text(data["self_check"]))
     section("自检结果", "\n".join(check))
 
-    section("截图和录屏", render_media(data["media"]) if data["media"]
-            else "<p class=\"note\">没有修复后的截图或录屏。</p>")
+    evidence = data.get("evidence") or {}
+    reason = (f"<p class=\"note\">不需要录屏的原因：{escape(evidence['note'])}</p>" if evidence.get("note") else "")
+    section("截图和录屏", reason + (render_media(data["media"]) if data["media"]
+                               else "<p class=\"note\">没有修复后的截图或录屏。</p>"))
 
     if data.get("commit_message"):
         message = f"<pre class=\"msg\">{escape(data['commit_message'], quote=False)}</pre>"
@@ -439,6 +494,32 @@ def render_page(data):
 <footer>由 mhxy-workspace report.py 生成</footer>
 </main></body></html>
 """
+
+
+def last_change(root, paths):
+    """这些改动文件最后一次修改的时间；早于它的截图、录屏和用例报告不是修复后的证据。"""
+    times = [(root / path).stat().st_mtime for path in paths if (root / path).is_file()]
+    return max(times, default=0)
+
+
+def check_evidence(kind, note, changed, media, cases):
+    """核对修复后的证据够不够，返回写进报告的说明；不够时抛出 ReportError。
+
+    media、cases 只含最后一次修改之后产生的：[{"kind": "image"|"video"}]、[{"status"}]。
+    """
+    if kind not in EVIDENCE:
+        raise ReportError(f"--evidence 只能是：{'、'.join(EVIDENCE)}")
+    if kind != "录屏" and any(path.startswith(resources.PREFIX) for path in changed):
+        raise ReportError("改了 prefab 就是界面改动，--evidence 必须是“录屏”")
+    if kind != "录屏" and not note.strip():
+        raise ReportError(f"--evidence {kind} 要用 --evidence-note 写明为什么不需要录屏")
+    videos = sum(item["kind"] == "video" for item in media)
+    images = len(media) - videos
+    passed = sum(item["status"] == "passed" for item in cases)
+    if not {"录屏": videos, "截图": videos + images, "用例": passed}[kind]:
+        raise ReportError(f"缺少修复后的证据：{EVIDENCE[kind]}。"
+                          "最后一次修改之前产生的不算，改完要重新自检；补不齐就按“需要你处理”停下，写明缺什么")
+    return {"kind": kind, "note": note.strip(), "videos": videos, "images": images, "passed_cases": passed}
 
 
 def report_dir(personal, issue_id):
@@ -491,14 +572,22 @@ def build(args):
         data["changes"], data["precheck"] = collect_changes(root, args.path)
     except precommit.PrecheckError as error:
         raise ReportError(f"无法收集改动：{error}") from None
-    case_media, case_sources, data["case_reports"] = [], [], []
+    changed_at = last_change(root, [item["path"] for item in data["changes"]])
+    case_media, case_sources, data["case_reports"], fresh_cases = [], [], [], []
     for path in resolve_case_reports(root, args.case_report):
         summary, media = load_case_report(path)
         data["case_reports"].append(summary)
         case_media += media
         case_sources += summary["sources"]
+        if path.stat().st_mtime >= changed_at:
+            fresh_cases.append(summary)
     extra = [Path(item) if Path(item).is_absolute() else root / item for item in args.media]
     problem = [Path(item) if Path(item).is_absolute() else root / item for item in args.problem_media]
+    if args.evidence and args.status == STATUSES[0]:
+        fresh = [{"kind": "video" if item.suffix.lower() in VIDEO_SUFFIXES else "image"}
+                 for item in case_media + extra if item.is_file() and item.stat().st_mtime >= changed_at]
+        data["evidence"] = check_evidence(args.evidence, args.evidence_note, [item["path"] for item in data["changes"]],
+                                          fresh, fresh_cases)
     target = report_dir(personal, args.issue_id)
     clear_report(target)
     target.mkdir(parents=True, exist_ok=True)
@@ -515,6 +604,7 @@ def summary_result(target, data):
             "changed_files": [item["path"] for item in data["changes"]],
             "blocking": len(data["precheck"]["blocking"]), "warnings": len(data["precheck"]["warnings"]),
             "case_reports": [f"{item['name']}：{item['status']}" for item in data["case_reports"]],
+            "evidence": data.get("evidence"),
             "media": len(data["media"]), "problem_media": len(data["problem_media"]),
             "case_files": [item["file"] for item in data.get("case_files", [])],
             "revision": data.get("revision")}
@@ -559,6 +649,9 @@ def main(argv=None):
                          help="用例执行器报告路径，或 latest（最新一份），可重复；同名目录中的截图录屏一并收入")
     builder.add_argument("--media", action="append", default=[], help="额外的修复后截图或录屏，可重复")
     builder.add_argument("--problem-media", action="append", default=[], help="工单自带的问题截图，放进问题定位，可重复")
+    builder.add_argument("--evidence", choices=list(EVIDENCE),
+                         help="这张单要求哪种修复后的证据；给了就核对，不够时不生成待提交的报告。无人值守必须给")
+    builder.add_argument("--evidence-note", default="", help="--evidence 不是“录屏”时必填：为什么不需要录屏")
     committer = commands.add_parser("commit", parents=[common], help="提交后补版本号")
     committer.add_argument("--revision", required=True)
     args = parser.parse_args(argv)

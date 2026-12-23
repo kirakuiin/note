@@ -1,6 +1,7 @@
 """真机用例执行器的隔离测试：execute_code 在本进程内模拟执行，不连接真实服务。"""
 import ast
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -732,6 +733,57 @@ class MediaTests(WarBase):
             report = self.run_case({"name": "v", "record": True, "steps": [{"exec": "1"}]})
         self.assertEqual(report["status"], "passed", report)
         self.assertTrue(any("mp4" in text for text in report["unverified"]))
+
+    def capture_run(self, window=(123, True), exit_code=None):
+        """用假窗口和假 ffmpeg 跑一个录像用例，返回 (报告, 假进程列表, 下发的代码列表)。"""
+        procs = []
+
+        class FakeProc:
+            def __init__(self, command, **kwargs):
+                self.command, self.code, self.stdin_data = command, exit_code, None
+                self.stderr = io.BytesIO(b"gdigrab failed")
+                procs.append(self)
+
+            def poll(self):
+                return self.code
+
+            def communicate(self, data=None, timeout=None):
+                self.stdin_data = data
+                Path(self.command[-1]).write_bytes(b"mp4")
+                return b"", b""
+
+        with patch.object(runner, "find_window", lambda pid: window), \
+                patch.object(runner, "find_ffmpeg", lambda: "ffmpeg.exe"), \
+                patch.object(runner, "CAPTURE_SETTLE", 0), patch.object(runner.subprocess, "Popen", FakeProc):
+            report = self.run_case({"name": "w", "record": True, "steps": [{"exec": "1"}]})
+        codes = [args["code"] for name, args in self.game.calls if name == "execute_code"]
+        return report, procs, codes
+
+    def test_record_uses_window_capture(self):
+        report, procs, codes = self.capture_run()
+        self.assertEqual(report["status"], "passed", report)
+        media = report["results"][0]["media"]
+        self.assertEqual(media["video_source"], "window")
+        self.assertTrue(Path(media["video"]).exists())
+        self.assertIsNone(self.recording)  # 没有调用客户端自带录像
+        command = procs[0].command
+        self.assertEqual(command[command.index("-i") + 1], "hwnd=123 ")  # 尾随空格绕过 ffmpeg 的句柄解析问题
+        self.assertEqual(procs[0].stdin_data, b"q")
+        shows = [code for code in codes if "ShowWindow" in code]
+        self.assertEqual(shows, [runner.SHOW_WINDOW.format(hwnd=123, cmd=4), runner.SHOW_WINDOW.format(hwnd=123, cmd=7)])
+
+    def test_record_falls_back_without_window(self):
+        report, procs, _ = self.capture_run(window=None)
+        self.assertEqual(report["status"], "passed", report)
+        self.assertEqual(procs, [])
+        self.assertEqual(report["results"][0]["media"]["video_source"], "engine")
+        self.assertTrue(any("找不到客户端窗口" in text for text in report["unverified"]))
+
+    def test_record_falls_back_when_ffmpeg_exits(self):
+        report, procs, codes = self.capture_run(exit_code=1)
+        self.assertEqual(report["results"][0]["media"]["video_source"], "engine")
+        self.assertTrue(any("窗口录制启动失败" in text and "gdigrab failed" in text for text in report["unverified"]))
+        self.assertEqual(len([code for code in codes if "ShowWindow" in code]), 2)  # 恢复后又最小化回去
 
 
 class SearchTests(unittest.TestCase):

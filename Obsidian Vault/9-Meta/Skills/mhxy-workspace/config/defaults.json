@@ -13,5 +13,6 @@
   "login_server": null,
   "client_idle_minutes": null,
   "patch_template": null,
-  "work_issue": null
+  "work_issue": null,
+  "skill_libraries": null
 }

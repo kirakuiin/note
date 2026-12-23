@@ -14,8 +14,11 @@
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import time
 import tokenize
@@ -57,6 +60,12 @@ PUMP_OPS = {
 }
 PUMP_SHORTHAND = {"attacker", "magic_id", "victims", "hp_chg", "hits", "life", "status", "addons"}
 VIDEO_WAIT = 30  # 停止录屏后等 mp4 写完的最长秒数
+# 录像优先在游戏外录制客户端窗口，见 start_capture 和 specs/2026-12-07-window-recording.md
+POPO_FFMPEG = r"C:\Program Files\Netease\POPO\popo\POPORecorder\ffmpeg.exe"
+CAPTURE_SETTLE = 1.0  # 启动 ffmpeg 后等多久确认它仍在运行
+CAPTURE_STOP_WAIT = 30  # 通知 ffmpeg 结束后最长等待秒数
+FALLBACK_NOTE = "，改用客户端自带录像（约 13 帧，画面会卡顿）"
+SHOW_WINDOW = "__import__('ctypes').windll.user32.ShowWindow({hwnd}, {cmd})"  # 4 恢复不激活，7 最小化不激活
 SHOT_WAIT = 10  # 截图异步写文件，等文件出现的最长秒数
 FRAMES_NOTIFY = {"name": "帧采集导出弹窗", "patch": "frame_collector.g_collector._notify_export_done",
                  "value": "lambda *args, **kwargs: None"}  # frames: true 时内部安装，见 begin
@@ -949,8 +958,10 @@ def run_case(client, root, case, settle_default, media=None):
     report = {"name": case["name"], "steps": [], "mocks": [], "errors": [], "unverified": []}
     start = time.time()
     failure = final_failure = None
-    # 收尾要处理的内容，见 finish：video／frames 为开始阶段确实开启了的录屏路径和帧数据路径
-    state = {"watching": False, "baseline": None, "patched": [], "custom": [], "video": None, "frames": None}
+    # 收尾要处理的内容，见 finish：video／frames 为开始阶段确实开启了的录屏路径和帧数据路径；
+    # capture 为游戏外的窗口录制（见 start_capture），engine_video 为退回客户端录像时交给客户端的路径
+    state = {"watching": False, "baseline": None, "patched": [], "custom": [], "video": None, "frames": None,
+             "capture": None, "engine_video": None}
 
     def main():
         begin(client, case, context, report, state)
@@ -1036,13 +1047,17 @@ def begin(client, case, context, report, state):
     installs = [f"_case_install({mock['name']!r}, {mock['patch']!r}, {render(mock['value'], context, code=True)!r})"
                 for mock in patches]
     video = media_path(context, ".mp4") if case.get("record") else None
+    state["video"] = video
+    if video:
+        start_capture(client, video, report, state)
+    engine_video = None if state["capture"] else video  # 窗口录不了时退回客户端录像
     # 开局整理在开始报错收集之前：关窗口时的报错不算被测内容的
     code, log = helpers_call(["_case_clean_ui()" if case.get("clean_ui", True) else "None",
                               "error_watch_start()", "_case_listeners()" if patches or case.get("mocks") else "None",
                               "[" + ", ".join(installs) + "]",
-                              f"_case_media_start({video!r}, {bool(case.get('frames'))!r})"])
+                              f"_case_media_start({engine_video!r}, {bool(case.get('frames'))!r})"])
     # 调用一发出就可能已生效：录屏、帧采集先登记，确认帧采集没开启时再撤销（见下方 media）
-    state.update({"watching": True, "patched": patches, "video": video,
+    state.update({"watching": True, "patched": patches, "engine_video": engine_video,
                   "frames": media_path(context, "_frames.json") if case.get("frames") else None})
     result = client.run(code, "开始：开局整理、报错收集、监听基线、patch Mock、录屏、帧采集", log)
     if result["error"] or not isinstance(result["ret"], list):
@@ -1073,6 +1088,132 @@ def begin(client, case, context, report, state):
         raise StepFailed(f"安装 Mock 失败：{failed}")
     if problems:
         raise StepFailed(f"开启录屏或帧采集失败：{problems}")
+
+
+def start_capture(client, video, report, state):
+    """在游戏外用 ffmpeg 录制客户端窗口（30 帧）；成功时 state["capture"] 记下进程和窗口，供 stop_capture 收尾。
+
+    客户端自带的录像接口是逐帧截图且隔帧丢帧，只有约 13 帧，还会加速帧数驱动的效果，所以优先录窗口。
+    客户端不在本机、本机没有可用的 ffmpeg 或 ffmpeg 启动即退出时，原因记入 unverified，
+    state["capture"] 保持 None，由调用方退回客户端录像。详见 specs/2026-12-07-window-recording.md。
+    """
+    try:
+        result = client.run("__import__('os').getpid()", "录像：取客户端进程号")
+    except (mcp_http.McpError, OSError) as error:
+        report["unverified"].append(f"读不到客户端进程号（{error}）" + FALLBACK_NOTE)
+        return
+    window = find_window(result["ret"]) if isinstance(result["ret"], int) else None
+    if not window:
+        report["unverified"].append("本机找不到客户端窗口（客户端可能不在本机）" + FALLBACK_NOTE)
+        return
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        report["unverified"].append("本机没有支持 gdigrab 和 libx264 的 ffmpeg（可用环境变量 MHXY_FFMPEG 指定）"
+                                    + FALLBACK_NOTE)
+        return
+    hwnd, iconic = window
+    if iconic:  # 最小化的窗口录不到画面；由客户端进程自己恢复，跨权限改不了管理员进程的窗口
+        client.run(SHOW_WINDOW.format(hwnd=hwnd, cmd=4), "录像：恢复最小化的客户端窗口（不抢焦点）")
+    # "hwnd=<句柄> " 末尾的空格不能省：ffmpeg n7.0.2 的 gdigrab 会把完整解析的数字误判为非法句柄
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "gdigrab", "-draw_mouse", "0",
+               "-framerate", "30", "-i", f"hwnd={hwnd} ", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart", video]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    time.sleep(CAPTURE_SETTLE)
+    if proc.poll() is not None:
+        detail = proc.stderr.read().decode("utf-8", "replace").strip()
+        report["unverified"].append(f"窗口录制启动失败（{clip(detail)}）" + FALLBACK_NOTE)
+        if iconic:
+            restore_minimized(client, hwnd, report)
+        return
+    state["capture"] = {"proc": proc, "hwnd": hwnd, "iconic": iconic}
+
+
+def stop_capture(client, state, report):
+    """结束窗口录制：通知 ffmpeg 正常收尾，超时则强制结束；原本最小化的窗口再最小化回去。"""
+    capture = state["capture"]
+    proc = capture["proc"]
+    try:
+        proc.communicate(b"q", timeout=CAPTURE_STOP_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        report["unverified"].append(f"窗口录制 {CAPTURE_STOP_WAIT} 秒内没有正常结束，已强制停止，mp4 可能不完整")
+    if capture["iconic"]:
+        restore_minimized(client, capture["hwnd"], report)
+
+
+def restore_minimized(client, hwnd, report):
+    """把录制前最小化的客户端窗口最小化回去；失败只记 unverified。"""
+    try:
+        client.run(SHOW_WINDOW.format(hwnd=hwnd, cmd=7), "录像：客户端窗口恢复为最小化")
+    except (mcp_http.McpError, OSError) as error:
+        report["unverified"].append(f"客户端窗口没能恢复为最小化：{error}")
+
+
+_FFMPEG = []  # find_ffmpeg 的缓存：[路径或 None]
+
+
+def find_ffmpeg():
+    """本机可用于窗口录制的 ffmpeg 路径（支持 gdigrab 输入和 libx264 编码），没有返回 None；本进程内缓存。
+
+    依次检查环境变量 MHXY_FFMPEG、PATH 中的 ffmpeg、POPO 自带的 ffmpeg。
+    """
+    if not _FFMPEG:
+        found = None
+        for candidate in (os.environ.get("MHXY_FFMPEG"), shutil.which("ffmpeg"), POPO_FFMPEG):
+            if candidate and Path(candidate).is_file() and ffmpeg_usable(candidate):
+                found = candidate
+                break
+        _FFMPEG.append(found)
+    return _FFMPEG[0]
+
+
+def ffmpeg_usable(path):
+    """该 ffmpeg 是否同时有 gdigrab 输入和 libx264 编码器。"""
+    try:
+        devices = subprocess.run([path, "-hide_banner", "-devices"], capture_output=True, timeout=20).stdout
+        encoders = subprocess.run([path, "-hide_banner", "-encoders"], capture_output=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"gdigrab" in devices and b"libx264" in encoders
+
+
+def find_window(pid):
+    """本机进程 pid 的可见、有标题的顶层窗口中正常尺寸最大的一个，返回 (句柄, 是否最小化)；没有返回 None。
+
+    用正常位置（GetWindowPlacement）比较尺寸，最小化的窗口也能参与比较。客户端不在本机时进程号对不上，返回 None。
+    """
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Placement(ctypes.Structure):
+        _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                    ("rcNormalPosition", wintypes.RECT)]
+
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+            place = Placement(length=ctypes.sizeof(Placement))
+            user32.GetWindowPlacement(hwnd, ctypes.byref(place))
+            rect = place.rcNormalPosition
+            found.append(((rect.right - rect.left) * (rect.bottom - rect.top), hwnd, bool(user32.IsIconic(hwnd))))
+        return True
+
+    user32.EnumWindows(visit, 0)
+    if not found:
+        return None
+    _, hwnd, iconic = max(found)
+    return hwnd, iconic
 
 
 def run_setup(client, setup, report):
@@ -1345,8 +1486,10 @@ def finish(client, case, context, report, state, settle_default):
     # 结束报错收集：合并成一次调用
     patches = list(reversed(state["patched"]))
     media = state["video"] or state["frames"]
+    if state["capture"]:
+        stop_capture(client, state, report)
     if patches or state["baseline"] is not None or state["watching"] or media:
-        items = [f"_case_media_finish({state['video']!r}, {state['frames']!r})" if media else "None",
+        items = [f"_case_media_finish({state['engine_video']!r}, {state['frames']!r})" if media else "None",
                  "[" + ", ".join(f"_case_restore({mock['name']!r})" for mock in patches) + "]",
                  "_case_listeners()" if state["baseline"] is not None else "None",
                  "error_watch_finish()" if state["watching"] else "None"]
@@ -1412,6 +1555,7 @@ def collect_media(state, finished, report):
     if state["video"]:
         if wait_file(Path(state["video"]), VIDEO_WAIT):
             files["video"] = state["video"]
+            files["video_source"] = "window" if state["capture"] else "engine"
         else:
             report["unverified"].append(f"停止录屏后 {VIDEO_WAIT} 秒内没有得到完整的 mp4：{state['video']}")
     if state["frames"] and "frames" in finished:

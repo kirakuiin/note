@@ -22,10 +22,11 @@
 | `default_devid` | 按 IP 查找不到调试设备时的兜底设备 ID，见 game-debugging.md「选择设备」 | 否 | 设备 ID 或 null |
 | `branches_root` | 开发分支总目录，创建或检出分支时使用，见 branch.md | 否 | 绝对路径或 null |
 | `login_accounts` | 自动启动客户端用的游戏账号池，按优先顺序排列，只存在用户级配置中，见「账号池」 | 否 | 只能用 `login-account` 维护；输出中只显示账号 |
-| `login_server` | 自动启动客户端登录的服务器名（如 `王卓为-trunk`、`模拟15`、`孙锐贤-test_branch`），每个分支通常固定，一般放工作区级；写法见「账号池」末尾 | 否 | 单行服务器名或 null |
+| `login_server` | 自动启动客户端登录的服务器名（如 `王卓为-trunk`、`模拟15`、`孙锐贤-test_branch`），每个分支通常固定，一般放工作区级；写法见「账号池」末尾。为 null 时按分支取默认：外测分支（`test_` 开头的周期分支）用 `模拟15`，trunk 用 `模拟14`，其他分支没有默认值；用户说明的服务器优先 | 否 | 单行服务器名或 null |
 | `client_idle_minutes` | 自动启动的客户端空闲多久后由兜底关闭，见 game-debugging.md「自动启动客户端」 | 否 | 1–9999 的整数分钟或 null（30） |
 | `patch_template` | 本分支的 Sunshine 打包模板名（中文），打 patch 和提测共用，放工作区级；`patch.py` 建模板或打包成功后自动记录，见 patch.md | 否 | 1–64 字符的单行文本或 null |
-| `work_issue` | 本分支默认的制作单工单号，研发分支提交后登记工时、推进度，开始跑覆盖率时改测试中，放工作区级；用户指定制作单号时自动记录，见 task-tracking.md「约定：制作单」 | 否 | 正整数工单号或 null |
+| `work_issue` | 本分支默认的制作单工单号，研发分支提交后登记工时、推进度，开始跑覆盖率时改测试中，放工作区级；用户指定制作单号时自动记录，见 task-tracking.md「约定：制作单」。它只管工时和进度，随时会换；和提单平台任务里记在用户名下的 bug 子单（`popo_bug.py task` 的 `subtickets`，修 bug 用，一般不变）是两回事，两个号通常不同，不要互相核对或替换 | 否 | 正整数工单号或 null |
+| `skill_libraries` | 技能库目录：用户点名的技能不在会话的技能列表里时，`workspace.py skill-find` 在这些目录里按名字和描述查找（只读，不安装），见入口规则「项目约定」。初始化时不询问，用户要用时再配置 | 否 | 用分号隔开的绝对路径（按顺序优先）或 null |
 
 null 表示明确不配置；用到该项时再请用户补齐。只有五个路径是初始化的必填项。
 
@@ -79,7 +80,7 @@ python "<skill>/scripts/workspace.py" login-account --account <游戏账号> --a
 python "<skill>/scripts/workspace.py" login-account --account <游戏账号> --remove-account --apply   # 移除
 ```
 
-服务器名由用户说出，保存到当前工作区：`config --root "<项目>" --set-local "login_server=<服务器名>" --apply`（只写工作区级配置，不动入口文件）。
+外测分支和 trunk 不配置也能用默认服务器（模拟15／模拟14，见上表）；用户说明要用别的服务器，或其他分支需要服务器时，由用户说出服务器名，保存到当前工作区：`config --root "<项目>" --set-local "login_server=<服务器名>" --apply`（只写工作区级配置，不动入口文件）。
 
 - **必须是具体的服务器名**，不能是类别。“模拟服”不是服务器名：模拟服都在大区 `刘强98服` 下，名字是 `模拟<编号>`（如 `模拟14`、`模拟15`），`login_server` 要填完整的 `模拟<编号>`。用户只说“模拟服”时问具体编号，不要替用户编，也不要把“模拟服”当选项。
 - **三种写法**：`模拟<编号>`；内服服务器列表（`serverlist.txt`）里的名字（如 `王卓为-trunk`）；不在该列表里的服务器写成客户端选服界面上的 `大区名-服务器名`（如大区 `孙锐贤` 下的 `test_branch` 写 `孙锐贤-test_branch`），脚本从客户端目录的 `common/server.ini` 解析，服务器名要写全，只有唯一命中才采用。

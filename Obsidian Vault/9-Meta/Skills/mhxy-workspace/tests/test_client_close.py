@@ -269,7 +269,8 @@ class ClientCloseTests(unittest.TestCase):
                 patch.object(c, "wait_result", return_value={"pid": 91}), \
                 patch.object(r, "process_info", return_value={"created": 910, "image": "x/mhmain.exe"}), \
                 patch.object(c, "list_devices", return_value=[{"devid": "new"}]), \
-                patch.object(c, "device_account", return_value="a@163.com"):
+                patch.object(c, "device_info", return_value={
+                    "account": "a@163.com", "source": (self.root / "xlogin/mainmenu.py").as_posix(), "platform": "pc"}):
             result = c.launch(self.root, self.base / "c.json", owner="issue:5")
         self.assertEqual((result["devid"], result["registered"]), ("new", True))
         entry = r.entries()[0]
