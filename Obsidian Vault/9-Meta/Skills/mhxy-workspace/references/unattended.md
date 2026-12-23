@@ -113,9 +113,15 @@ python "<skill>/scripts/report.py" commit --root "<项目>" --issue-id <工单�
 python "<skill>/scripts/unattended.py" result --root "<项目>" --issue-id <工单号> --status <待提交|需要你处理|放弃|等前一单提交> --reason "<原因>" [--file <改动文件>]... [--message-file <提交说明>] [--self-check "<自检结果>"] [--review-rounds <轮数> | --review-skip "<不需要 review 的原因>"] [--report <报告目录或 index.html>] [--waiting-for <占用文件的工单号>] [--candidates-file <test 结果 JSON>] [--pm-status … --pm-hours … --pm-activity …]
 ```
 
-- 写到 `.mhxy-workspace/unattended/<工单号>/result.json`，字段固定：`issue_id`、`status`、`reason`、`changed_files`、`commit_message`、`self_check`、`report_path`、`branch`、`written_at`；之后按顺序可能多出可选字段 `waiting_for`、`candidates`、`pm_update`、`bug_note`、`evidence`、`review`（见下）。
+- 写到 `.mhxy-workspace/unattended/<工单号>/result.json`，字段固定：`issue_id`、`status`、`reason`、`changed_files`、`commit_message`、`self_check`、`report_path`、`branch`、`written_at`；之后按顺序可能多出可选字段 `waiting_for`、`candidates`、`pm_update`、`bug_note`、`evidence`、`review`、`handoff`（见下）。
 - “待提交”要求改动文件、提交说明、自检结果、报告齐全，且报告核对过修复后的证据、包含全部改动文件、生成之后没再改过文件，否则报错；脚本把证据写进 `evidence` 字段；`reason` 写一句处理结论。“需要你处理”“放弃”只要求原因，别的有就填。“等前一单提交”另外必须给 `--waiting-for`（其他状态不能给），结果多一个字段 `waiting_for`。
 - **review 交代**（仅“待提交”，用户 2026-12-23 定）：做过的给 `--review-rounds`，脚本核对 review 指纹，通过之后又改过的文件要先补增量 review；按 `code-review.md` 不需要的给 `--review-skip`，写明改了什么、为什么不涉及逻辑，原因会显示在提交卡片上。只改 prefab 的不用给，脚本自动记为不需要。
+- **转服务端说明**（用户 2026-12-23 定）：查明要服务端改时（包括两端都要改、动手后才发现的），“放弃”或“需要你处理”的结果必须用 `--handoff-file` 带上，调用方私聊发给用户，由用户决定转给谁；会话自己不联系任何人。要让没看过这张单的服务端同事直接看懂，不超过 1500 字，每项另起一行：
+  - `现象：` 玩家看到什么、应该是什么，带 bug 单号；
+  - `复现步骤：` 单子里没写就写“单子未提供”，不要编；
+  - `服务端位置：` 文件、函数和行，以及那里现在是怎么做的；没有查到确切位置就写查过哪里、为什么判断在服务端；
+  - `建议改法：` 只是推测的要写明“推测”；
+  - `客户端配合：` 要不要改、改哪里、谁先改；不用改写“不需要”。
 - **候选原语**：真机自检的 test 结果里 `candidates` 不为空时，把那份 test 结果 JSON（或只含候选原语列表的 JSON 文件）用 `--candidates-file` 传入，结果多一个字段 `candidates`（每条 `kind`、`content`、`runs`、`note`，格式见 `cli.md`「读取结果」）。为空时不给。任何状态都可以带。
 - 较长的文字用 `--reason-file`、`--self-check-file` 从文件读取。`unattended.py show` 读回结果。
 - **维护单的工单更新**（仅“待提交”）：按 `task-tracking.md`「更新工单」判断是不是维护单并算出工时，是的话追加 `--pm-status "代码审查" --pm-status-from "新建,10%,20%,30%,40%,50%,60%,70%,80%,90%" --pm-hours <数值> --pm-activity "程序开发-制作"`（需要备注时加 `--pm-comments`）。改到「代码审查」时平台还要求填 AI Coding Level，无人值守的单一律「L4 - 全自主Agent」，脚本在给了 `--pm-status` 时自动填上，不用另写 `--pm-ai-level`。结果文件末尾会多一个 `pm_update` 对象（`status`、`status_from`、`ai_level`、`hours`、`activity`、`comments`）；不是维护单时不加这些参数，结果文件没有这个字段。会话自己不调用 `pm_update.py --apply`：调用方在用户点“提交”、提交成功后，把 `pm_update` 的各项原样传给 `pm_update.py --issue-id <工单号> … --apply`，并按它的退出码和输出通知用户；随后用 `report.py commit` 给报告补版本号。

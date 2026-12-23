@@ -365,6 +365,17 @@ class UnattendedResultTests(Workspace):
         self.report_data("860053")
         self.assertIn("又改过", run(unattended, *done)[2]["error"])
 
+    def test_handoff_for_server_side_bugs(self):
+        text = "\n".join(f"{label}：内容" for label in unattended.HANDOFF_LABELS)
+        stop = ("result", *self.common, "--status", "放弃", "--reason", "要服务端改")
+        code, output, error = run(unattended, *stop, "--handoff-file", self.write("handoff.txt", text + "\n第二行"))
+        self.assertEqual((code, error), (0, None))
+        self.assertEqual(tuple(output["result"]), unattended.FIELDS + ("handoff",))
+        self.assertEqual(run(unattended, "show", *self.common)[1]["result"], output["result"])
+        self.assertIn("服务端位置", run(unattended, *stop, "--handoff", text.replace("服务端位置：内容", "服务端位置："))[2]["error"])
+        self.assertIn("1500", run(unattended, *stop, "--handoff", text + "长" * 1500)[2]["error"])
+        self.assertIn("只有", run(unattended, *self.ready, "--handoff", text)[2]["error"])
+
     def test_prefab_only_needs_no_review(self):
         self.assertEqual(unattended.review_record(self.root, ["../_test/ui/a.mhprefab"], None, None)["rounds"], 0)
         with self.assertRaises(unattended.ResultError):

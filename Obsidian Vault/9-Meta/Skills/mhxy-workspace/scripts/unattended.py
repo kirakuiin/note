@@ -24,7 +24,8 @@ status 为“待提交”时，改动文件、提交说明、自检结果和报�
   （不超过 20 字，一行）；
 - evidence：待提交必有，取自处理报告里核对过的修复后证据（kind、note、videos、images、passed_cases，
   见 report.py 的 --evidence），调用方据此决定能不能给用户发提交确认；
-- review：待提交必有，Codex review 的轮数 rounds，没做时为 0 并在 note 写明为什么不需要，调用方显示给用户。
+- review：待提交必有，Codex review 的轮数 rounds，没做时为 0 并在 note 写明为什么不需要，调用方显示给用户；
+- handoff：要服务端改时给出（只用于“放弃”“需要你处理”），可以直接转发给服务端同事的说明，调用方私聊发给用户。
 """
 import argparse
 from datetime import datetime
@@ -47,10 +48,12 @@ STATUSES = (READY, "需要你处理", "放弃", WAITING)
 FIELDS = ("issue_id", "status", "reason", "changed_files", "commit_message", "self_check", "report_path",
           "branch", "written_at")
 WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD = "waiting_for", "candidates", "pm_update", "bug_note"
-EVIDENCE_FIELD, REVIEW_FIELD = "evidence", "review"
+EVIDENCE_FIELD, REVIEW_FIELD, HANDOFF_FIELD = "evidence", "review", "handoff"
+HANDOFF_LABELS = ("现象", "复现步骤", "服务端位置", "建议改法", "客户端配合")   # 转服务端说明必有的几项，各自起一行
+HANDOFF_MAX = 1500
 REVIEW_ROUNDS_MAX = 3   # 见 code-review.md「收敛条件」
 # 可选字段，只能按这个顺序排在固定字段之后。
-OPTIONAL = (WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD, EVIDENCE_FIELD, REVIEW_FIELD)
+OPTIONAL = (WAIT_FIELD, CANDIDATES_FIELD, PM_FIELD, BUG_FIELD, EVIDENCE_FIELD, REVIEW_FIELD, HANDOFF_FIELD)
 BUG_NOTE_MAX = 20   # popo 工单备注正文的字数上限（用户 2026-11-12 定）
 PM_KEYS = ("status", "status_from", "ai_level", "hours", "activity", "comments")
 DEFAULT_AI_LEVEL = "L4 - 全自主Agent"   # 无人值守会话的工单一律 L4（用户 2026-11-12 定，见 task-tracking.md「更新工单」）
@@ -126,6 +129,18 @@ def validate(result):
         workspace.validate_issue_key(result[WAIT_FIELD])
         if result[WAIT_FIELD] == result["issue_id"]:
             raise ResultError("--waiting-for 不能是本工单")
+    if HANDOFF_FIELD in result:
+        handoff = result[HANDOFF_FIELD]
+        if result["status"] not in ("需要你处理", "放弃"):
+            raise ResultError("只有“需要你处理”“放弃”才能带转服务端说明")
+        if not isinstance(handoff, str) or len(handoff) > HANDOFF_MAX:
+            raise ResultError(f"转服务端说明不能超过 {HANDOFF_MAX} 个字")
+        # 内容可以换行写；下一个非空内容就是别的项时，说明这一项是空的
+        following = "|".join(HANDOFF_LABELS)
+        missing = [label for label in HANDOFF_LABELS
+                   if not re.search(rf"(?m)^{label}[：:]\s*(?!\s|(?:{following})[：:])\S", handoff)]
+        if missing:
+            raise ResultError("转服务端说明缺少（每项另起一行，写成“现象：…”，没有的写明原因）：" + "、".join(missing))
     if CANDIDATES_FIELD in result:
         validate_candidates(result[CANDIDATES_FIELD])
     if PM_FIELD in result:
@@ -259,6 +274,8 @@ def write_result(args):
                                               args.pm_activity, args.pm_comments)))
     if args.bug_note is not None:
         result[BUG_FIELD] = args.bug_note.strip()
+    if args.handoff is not None or args.handoff_file is not None:
+        result[HANDOFF_FIELD] = text_argument(args.handoff, args.handoff_file, "转服务端说明")
     validate(result)
     if args.status == READY:
         result[EVIDENCE_FIELD] = report_evidence(root, report_file, args.issue_id, files)
@@ -315,6 +332,8 @@ def main(argv=None):
     writer.add_argument("--pm-comments", default="", help="工时备注（pm_update.py --comments）")
     writer.add_argument("--bug-note", help=f"popo 工单（--issue-id popo-<单号>）必填：写到 bug 单上的备注，"
                         f"不超过 {BUG_NOTE_MAX} 字；待提交写怎么修的，其余写原因")
+    writer.add_argument("--handoff", help="要服务端改时的转交说明，每项一行：" + "、".join(HANDOFF_LABELS))
+    writer.add_argument("--handoff-file")
     commands.add_parser("show", parents=[common], help="读回结果文件")
     args = parser.parse_args(argv)
     try:
