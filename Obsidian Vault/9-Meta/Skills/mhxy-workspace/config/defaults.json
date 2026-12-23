@@ -14,5 +14,6 @@
   "client_idle_minutes": null,
   "patch_template": null,
   "work_issue": null,
-  "skill_libraries": null
+  "skill_libraries": null,
+  "lessons_dir": null
 }

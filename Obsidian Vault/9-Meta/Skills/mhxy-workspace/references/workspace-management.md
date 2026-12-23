@@ -27,6 +27,7 @@
 | `patch_template` | 本分支的 Sunshine 打包模板名（中文），打 patch 和提测共用，放工作区级；`patch.py` 建模板或打包成功后自动记录，见 patch.md | 否 | 1–64 字符的单行文本或 null |
 | `work_issue` | 本分支默认的制作单工单号，研发分支提交后登记工时、推进度，开始跑覆盖率时改测试中，放工作区级；用户指定制作单号时自动记录，见 task-tracking.md「约定：制作单」。它只管工时和进度，随时会换；和提单平台任务里记在用户名下的 bug 子单（`popo_bug.py task` 的 `subtickets`，修 bug 用，一般不变）是两回事，两个号通常不同，不要互相核对或替换 | 否 | 正整数工单号或 null |
 | `skill_libraries` | 技能库目录：用户点名的技能不在会话的技能列表里时，`workspace.py skill-find` 在这些目录里按名字和描述查找（只读，不安装），见入口规则「项目约定」。初始化时不询问，用户要用时再配置 | 否 | 用分号隔开的绝对路径（按顺序优先）或 null |
+| `lessons_dir` | 经验库目录，里面有 `_index.md`：动手前先查、经用户同意后写入，见入口规则「按需读取」和 session.md「经验沉淀」。放用户级。目录在用户的笔记库里，skill 文件里不写它的具体路径 | 否 | 绝对路径或 null |
 
 null 表示明确不配置；用到该项时再请用户补齐。只有五个路径是初始化的必填项。
 
@@ -148,6 +149,6 @@ python "<skill>/scripts/workspace.py" clean --root "<项目>" --apply
 
 - **会删除**：`.mhxy-workspace/` 内的全部内容，包括工作区级配置、索引和收录名单、工单正文和图片、`tracking.json`、覆盖率登记和 Mock（含覆盖率用例）、改动执行检查的用例脚本、用例执行器的用例、报告和通过记录 `cases/`、CR diff 及其清单和上传记录 `applied.json`（清理后脚本不再能拦截同一工单的重复上传）、`codex_cli.py` 的任务目录 `codex-cli/`、review 指纹 `review-mark.json`、会话交接文件 `handoff/`、处理报告 `reports/`、无人值守结果 `unattended/`、SVN 更新的备份 `backups/`（清理前确认里面的 patch 不再需要）。目录本身保留为空；目录不存在时不创建。
 - **拒绝清理**：`codex-cli/` 中有任务的 `state.json` 状态为 starting／running，或 test 任务（含 `lock` 建立的 native 任务）的 `released` 不是 true，或任务目录没有、无法读取 state.json（状态未知）时，预览和应用都报错并列出这些任务，不删除任何内容。请用户先等任务结束、取消或 release，再重新预览；没有 state.json 的目录按报错中的方法核实后由用户手动删除。
-- **不会修改**：spec、业务代码、AGENTS.md、CLAUDE.md、用户级配置、用户级经验库 `~/.mhxy-workspace/lessons/` 和远端任务。
+- **不会修改**：spec、业务代码、AGENTS.md、CLAUDE.md、用户级配置、经验库（`lessons_dir`）和远端任务。
 - **安全检查**：脚本先扫描全部待删项，遇到符号链接、目录联接或其他 reparse point 就整体停止。请用户先核实并处理该链接，再重新预览；不要用递归删除绕过。清理无法撤销；中途遇到文件占用等错误时，会报告可能已部分清理。不要在其他程序正在修改这个目录时清理。
 - **清理之后**：下次 context 以当时为新起点建立空索引，之后只收录新建或修改的 spec。配置覆盖、追踪和覆盖率登记要等用户再做对应操作时才会重新创建，不需要重新初始化。

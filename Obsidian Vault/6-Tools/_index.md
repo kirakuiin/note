@@ -29,6 +29,9 @@ visibility: public
 ### 测试
 - [[测试-NUnit]]
 
+### 性能分析
+- [[性能分析-Tracy]]
+
 ### AI 助手
 - [[AI-Cursor]]
 - [[AI-ClaudeCode]]

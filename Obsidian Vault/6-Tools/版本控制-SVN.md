@@ -179,6 +179,26 @@ svn switch URL
 
 如果想要在另一个版本下工作，使用切换相比于检出会节省大量的时间。
 
+# 常见问题
+
+## 目录改名报「拒绝访问」
+
+有进程占着顶层目录本身的句柄。子目录都能改名、只有顶层目录改不了时，通常是 TortoiseSVN 的状态缓存进程 `TSVNCache.exe`（负责资源管理器的图标叠加）。结束它再改名即可，它会自动重启，不影响工作副本：
+
+```powershell
+Stop-Process -Name TSVNCache -Force
+```
+
+仍失败时，查命令行里含该目录的进程；以该目录为工作目录的终端、编辑器也会占用。
+
+## 中文文件名报「does not exist」或「was not found」
+
+`svn status` 能看到文件，但 `svn mv`、`svn info`、`svn cat` 报 `E155010` 或 `W155010`。原因是 TortoiseSVN 的 `svn.exe` 按控制台代码页解码参数：控制台是 UTF-8（65001），系统代码页是 GBK（936）时，中文参数会转错。在 cmd 里先切代码页：
+
+```powershell
+cmd /c "chcp 936 >nul & svn mv 旧名.txt 新名.txt"
+```
+
 # 特殊记号
 
 - `^`代表版本库的根目录，比如`^/trunk`就代表版本库根目录下的`trunk`目录。
