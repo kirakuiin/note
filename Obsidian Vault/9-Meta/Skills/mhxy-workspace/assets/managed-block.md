@@ -77,7 +77,7 @@ Claude 主会话在第 2、4、6 步完成后和开始另一项功能前检查�
 | 查配置字段的含义，修改配置、初始化、清理 `.mhxy-workspace/` | `workspace-management.md` |
 | 提示词明确要求“按无人值守模式处理工单”；或用户要求生成工单处理报告 | `unattended.md` |
 | 用户给出 Figma 交互稿（UX 稿）链接，要拆需求、看有哪些界面、对照 PC 和互通，或据此制作 UI | `ux-doc.md` |
-| 根据交互稿生成验收文档，或对照它验收做好的界面 | `ux-accept.md` |
+| 根据交互稿生成验收文档、对照它验收做好的界面，或检查界面的底板、图片、颜色、位置和稿子是否一致 | `ux-accept.md` |
 | 给策划、美术出带录像的表现报告（界面、动效、战斗演出） | `showcase-report.md`；录像同时遵循 `game-debugging.md`「用例执行器」 |
 | Claude 主会话：流程检查点的会话交接、提交后的记忆整理和经验沉淀 | `session.md` |
 | 看 tcp 资源：渲染帧、看 key 点、多层按 key 点叠加对比（不走 openforge 的 resource_info／resource_preview） | `tcp-view.md` |
