@@ -43,6 +43,7 @@ sync 会写入用户级配置、AGENTS.md 和 CLAUDE.md 的受管区段、Claude
 ## 维护本 skill
 
 - **每条规则只在一个文件里完整描述**，其他地方只放链接。归属：配置、密码、入口文件、索引、hook、清理 → `workspace-management.md`；其余按能力写在各自的 reference 里。入口模板 `assets/managed-block.md` 只放每次会话都要遵守的内容：会话开始、项目约定、开发流程概要（细节链接到对应 reference）、需求索引和追踪工单的用法、「按需读取」表和边界；配置字段等细节只放链接，完整说明留在对应的 reference。
+- **说明文件只减不增**（原则见 [engineering-principles.md](references/engineering-principles.md)「文档是负债」）：`python "<skill>/scripts/docs_check.py"` 查超长、重复和失效的引用，跑测试时会自动查。报超长先精简，不放宽 `config/docs-budget.json`；精简后加 `--tighten` 收紧上限。
 - 版本的唯一来源是 `config/version.json`。修改模板或行为时递增发布版本；结构不兼容时再递增结构版本（当前只支持 2）。
 - 升级 skill（递增发布版本）后，各工作区下次运行 `context`（Claude Code 是开会话时的 hook）会自动把入口文件的受管区段更新到新版本，不需要逐个 sync，见 workspace-management.md「入口规则自动更新」。所以改了入口模板一定要递增发布版本，否则已有工作区不会更新。references 直接从安装目录引用，改了立即生效。
 - 新能力放进 `references/` 和 `scripts/`，并在入口模板的「按需读取」表里加一行。保持只依赖标准库；`cryptography` 只是 OpenID 登录的可选依赖。

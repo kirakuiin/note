@@ -38,7 +38,7 @@ def draft(project):  # noqa: F811
         return {"id": f"A{number:02d}", "board": board["id"], "title": f"第{number}条", "sections": ["主图", "购买"], "pre": "无",
                 "steps": ["点击"], "expect": ["弹出确认"], "quote": quote, "how": "程序", **extra}
     doc = {"questions": {"Q1": "关闭哪个？"}, "items": [
-        item(1, ["点击后弹确认", "是否购买这件商品"]), item(2, ["买完关闭"], ask=["Q1"], server=True)]}
+        item(1, ["点击后弹确认", "是否购买这件商品"]), item(2, ["买完关闭"], ask=["Q1"], server=True, phases=list(a.PHASES))]}
 
     def run(action, *more):
         (folder / "验收-PC.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
@@ -118,9 +118,11 @@ def test_build_lock_and_summary(draft, capsys):
 
     doc["items"][0].update(result="已修复", note="改了 a.py", bind="btn_buy")
     doc["items"][1].update(result="待确认", note="见 Q1")
+    capsys.readouterr()
     assert run("build") == 0
     text_ = (folder / "验收-PC.md").read_text(encoding="utf-8")
-    assert "已修复 1，待确认 1，共 2 条" in text_ and "### 需要你决定" in text_ and "btn_buy" in text_
+    assert "已修复 1，待确认 1，共 2 条" in text_ and "### 需要你决定" in text_
+    assert "### A02" in text_ and "### A01" not in text_ and "btn_buy" not in text_  # 有结论的不再全文展开
 
     doc["items"][0]["expect"] = ["什么都行"]
     capsys.readouterr()
@@ -128,6 +130,43 @@ def test_build_lock_and_summary(draft, capsys):
     doc["items"].pop(0)
     doc["skip"] = {"点击后弹确认": "x", "是否购买这件商品": "x"}
     assert run("build") == 1 and "A01" in output(capsys)["error"]  # 删条目也算改预期
+
+
+def test_finished_document_is_short(draft, capsys):
+    """全部有结论后只剩结果、已定的结论和每条一行；原因相同的合并。"""
+    doc, run, cache, folder, board = draft
+    a.picture_path(cache, board["id"]).write_bytes(png())
+    assert run("build", "--lock") == 0
+    first, second = doc["items"]
+    first.update(result="通过", note="用例甲")
+    second["result"] = "通过"
+    capsys.readouterr()
+    assert run("build") == 1 and "Q1 还没写结论" in "".join(output(capsys)["problems"])
+    doc["questions"]["Q1"] = {"q": "关闭哪个？", "answer": "关闭弹窗"}
+    assert run("build") == 1 and "date" in "".join(output(capsys)["problems"])
+    doc["questions"]["Q1"].update(by="用户", date="2026-01-02")
+    doc["adjustments"] = [{"text": "按钮改成蓝色"}]
+    assert run("build") == 1 and "adjustments" in "".join(output(capsys)["problems"])
+    doc["adjustments"][0].update(by="用户", date="2026-01-03")
+    assert run("build") == 0
+    text_ = (folder / "验收-PC.md").read_text(encoding="utf-8")
+    assert "- Q1 关闭弹窗（用户，2026-01-02）" in text_ and "- 按钮改成蓝色（用户，2026-01-03）" in text_
+    assert "- A01 第1条：用例甲" in text_ and "验收规则" not in text_ and "稿子没说清的" not in text_ and "图-PC" not in text_
+    first.update(result="服务端负责", note="都由服务端决定")
+    second.update(result="服务端负责", note="都由服务端决定")
+    assert run("build") == 0
+    assert "- **A01 第1条、A02 第2条**：都由服务端决定" in (folder / "验收-PC.md").read_text(encoding="utf-8")
+
+
+def test_server_boards_need_phases(draft, capsys):
+    doc, run, *_, board = draft
+    doc["items"][1]["phases"] = ["数据未到", "别的"]
+    assert run("build") == 1
+    problems = "".join(output(capsys)["problems"])
+    assert "重复刷新、切走再切回" in problems and "phases 只能是" in problems
+    doc["items"][1]["phases"] = []
+    doc["skip_phases"] = {board["id"]: {p: "数据随打开请求一起到" for p in a.PHASES}}
+    assert run("build") == 1 and "images" in output(capsys)["error"]  # 核对已通过，只差画板图
 
 
 def test_build_without_pillow(draft, monkeypatch, capsys):

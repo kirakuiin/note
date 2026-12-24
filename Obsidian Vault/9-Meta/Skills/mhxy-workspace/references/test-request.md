@@ -2,7 +2,7 @@
 
 用户要求提测时读取本文件。提测是一个制作周期的最后一步：在提测系统（`https://newtestreport.eros.nie.netease.com`）上填好客户端负责的内容并保存，把提测单链接交给用户。
 
-脚本 `scripts/testreport.py` 用用户级配置中的 CORP 账号走 eros 统一登录，会话只在内存中。没有已存密码、又没有交互终端时，按 workspace-management.md「密码」处理。
+脚本 `scripts/testreport.py` 用用户级配置中的 CORP 账号走 eros 统一登录，会话只在内存中；没有密码时见 workspace-management.md「密码」。
 
 ## 字段分工
 

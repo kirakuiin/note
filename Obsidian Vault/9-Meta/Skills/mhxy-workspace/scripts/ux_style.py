@@ -37,7 +37,7 @@ SAME_PIXELS = 8  # 同一张图的平均色差在 3 以内，不同的图在 25 
 RESOURCE_ROOT = os.environ.get("MHXY_RES_ROOT", r"O:\pc_all\xyq_all_res")  # _test 里没有的资源从这里找
 COMMON = ("newuniversal2020", "newuniversal2021_yellow")  # 通用控件目录，用来提示稿子要的是哪个资源
 DECISIONS = ("不是问题", "待确认")
-KINDS = ("资源不同", "文字颜色不同", "字号不同", "文字不同", "位置或尺寸不同", "稿子有、prefab 没对上", "临时资源", "要看图")
+KINDS = ("资源不同", "文字颜色不同", "字号不同", "文字不同", "位置或尺寸不同", "稿子有、prefab 没对上", "稿子没有、界面多出来", "各界面画得不一致", "临时资源", "要看图")
 RESOURCE = re.compile(r"[A-Za-z]+\d*_\S")  # yellow_btn_黄按钮、img_框；“内底板”这种中文组件名认不出资源
 
 
@@ -532,6 +532,11 @@ def find_window(board, root, controls, components, frame):
     return (window, items, score) if score > best[0] else (best[1], best[2], best[0])
 
 
+def number(*parts):
+    """差异编号只取决于内容，重跑不变。"""
+    return "S" + hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()[:6]
+
+
 def differences(prefab, root, draft, controls, window_size=None, pictures=None, board=None):
     """返回 (差异列表, 皮肤画的底板, 由代码填的文字数)。同一控件的同类差异合并；编号只取决于内容，重跑不变。"""
     found, skinned, dynamic = {}, [], 0
@@ -540,8 +545,7 @@ def differences(prefab, root, draft, controls, window_size=None, pictures=None, 
         """same 相同的合并成一条。"""
         where = re.sub(r"\d+$", "*", control["path"]) if control else ""  # Bg1、Bg2……成排的同款控件算一处
         name = "" if not item else item["text"] if item["kind"] == "text" else plain_name(item)
-        key = json.dumps([prefab, kind, where, name if item and item["kind"] == "image" or not control else "", same or wanted], ensure_ascii=False)
-        ident = "S" + hashlib.sha256(key.encode()).hexdigest()[:6]
+        ident = number(prefab, kind, where, name if item and item["kind"] == "image" or not control else "", same or wanted)
         entry = found.setdefault(ident, {"id": ident, "kind": kind, "where": where, "rects": [], "draft": wanted, "actual": actual, "name": name})
         if item and item["rect"] not in entry["rects"]:
             entry["rects"].append(item["rect"])
@@ -596,11 +600,45 @@ def differences(prefab, root, draft, controls, window_size=None, pictures=None, 
     return list(found.values()), skinned, dynamic
 
 
-def extra_images(draft, controls):
-    """prefab 里一直显示、稿子对应位置没有的图片控件，只作参考。"""
-    used = {id(c) for item, c, _, _ in match(draft, controls) if c}
-    return [f"{c['path']}（{c['files'][0]}）" for c in controls
-            if not c["hidden"] and c["images"] and c["type"] in ("Image", "Button") and id(c) not in used]
+def covered(draft, controls):
+    """稿子里有对应内容的控件：直接对上的，和叠在同一位置、大小相近的（底框和图标叠放时只会对上一个）。"""
+    places = [i["rect"] for i in draft if i["kind"] == "image"]
+    return {c["path"] for _, c, _, _ in match(draft, controls) if c} | {
+        c["path"] for c in controls if any(overlap(p, placed(c, p)) > MIN_OVERLAP for p in places)}
+
+
+def shown_name(control):
+    return next((t for t, _ in control["labels"] if t), "") or (control["files"] or [""])[0]
+
+
+def extras(prefab, controls, used):
+    """一直显示、稿子里没有的图片和按钮；used 要合并这个 prefab 对照过的全部画板。"""
+    found = {}
+    for c in controls:
+        if c["hidden"] or c["path"] in used or c["type"] not in ("Image", "Button", "GroupButton") or not shown_name(c):
+            continue
+        kind, where = "稿子没有、界面多出来", re.sub(r"\d+$", "*", c["path"])
+        ident = number(prefab, kind, where, shown_name(c))
+        found.setdefault(ident, {"id": ident, "kind": kind, "where": where, "rects": [], "draft": "没有", "actual": shown_name(c),
+                                 "name": ""})["rects"].append(c["rect"])
+    return list(found.values())
+
+
+def inconsistent(prefabs):
+    """成组的图标（Icon1、Icon2……）在不同界面用的图部分相同、部分不同，多半有一处画错；稿子自己也会画错，所以只比 prefab。"""
+    groups = {}
+    for name, controls in prefabs.items():
+        for c in controls:
+            if not c["hidden"] and c["type"] == "Image" and c["files"] and re.search(r"\d$", c["path"]):
+                groups.setdefault((name, re.sub(r"\d+$", "*", c["path"])), set()).add(re.sub("^底图", "", Path(c["files"][0]).stem.split("_")[-1]))
+    groups, found = sorted((k, v) for k, v in groups.items() if len(v) >= 3), []
+    for k, ((name, where), icons) in enumerate(groups):
+        for (other, place), theirs in groups[k + 1:]:
+            if name != other and icons & theirs and icons != theirs:
+                left, right = "、".join(sorted(icons)), "、".join(sorted(theirs))
+                found.append({"id": number(where, place, left, right), "kind": "各界面画得不一致", "where": f"{where} 和 {place}", "rects": [],
+                              "draft": left, "actual": right, "name": ""})
+    return found
 
 
 # ---------- 输出 ----------
@@ -634,23 +672,30 @@ def mark(cache, board_id, board, window, found, target):
 def render(name, page, reports, decisions, warnings):
     rows = [f for r in reports for f in r["found"]]
     left = [f for f in rows if f["id"] not in decisions]
+    listed = lambda r: [f for f in r["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]
     out = [f"# {name}：{page} 样式检查", "", f"由 `ux_style.py` 生成，重跑会覆盖；结论写进 `样式-{page}.json` 的 `decisions`。", "",
            f"比了 {len(reports)} 个 prefab，差异 {len(rows)} 处，其中 {len(left)} 处还没处理。" +
            "、".join(f"{k} {n}" for k, n in Counter(f["kind"] for f in left).items())]
     waiting = [f for f in rows if decisions.get(f["id"], {}).get("result") == "待确认"]
     if waiting:
-        out += ["", "## 需要你决定", ""] + [f"- **{f['id']}** {f['kind']}，{ux.flat(f['name'] or '')}：稿子 {f['draft']}，现在 {f['actual']}。"
+        out += ["", "## 需要你决定", ""] + [f"- **{f['id']}** {f['kind']}{'，' if f['name'] else ''}{ux.flat(f['name'] or '')}：稿子 {f['draft']}，现在 {f['actual']}。"
                                        f"{ux.flat(decisions[f['id']]['note'])}" for f in waiting]
     if warnings:
         out += ["", "## 没查到的", ""] + [f"- {w}" for w in warnings]
+    out += ["", "## 对照范围", "", "由代码填的文字、图标和窗口皮肤要在客户端里看。判为“不是问题”的只计数，原因在 JSON 里。", "",
+            "| prefab | 稿子画板 | 对上 | 由代码填 | 窗口皮肤 | 不是问题 |", "| --- | --- | --- | --- | --- | --- |"]
+    out += [f"| {r['prefab']} | {r['board']} | {r['matched']}/{r['items']} | {r['dynamic']} | {r['skin'] or '-'} | {len(r['found']) - len(listed(r))} |"
+            for r in reports]
     for r in reports:
+        if not listed(r):
+            continue
         out += ["", f"## {r['prefab']}", "", f"对照稿子：{r['board']}，窗口节点 {r['frame']}（{r['frame_name']}），稿子控件 {r['items']} 个，对上 {r['matched']} 个；{r['dynamic']} 处文字或图标由代码填，要在客户端里看。"]
         if r["skin"]:
             out += [f"窗口皮肤 `{r['skin']}`；稿子的底板和顶条：{'、'.join(dict.fromkeys(r['skinned'])) or '没认出'}。截图确认是否一致。"]
         if r["picture"]:
             out += ["", f"![差异位置]({r['picture']})"]
         for kind in KINDS:
-            some = [f for f in r["found"] if f["kind"] == kind]
+            some = [f for f in listed(r) if f["kind"] == kind]
             if some:
                 out += ["", f"### {kind}（{len(some)}）", "", "| 编号 | 稿子控件 | 稿子 | 现在 | prefab 控件 | 结论 |", "| --- | --- | --- | --- | --- | --- |"]
                 for f in some:
@@ -658,29 +703,45 @@ def render(name, page, reports, decisions, warnings):
                     done = f"{decision['result']}：{ux.flat(decision['note'])}" if decision else ""
                     cells = [f["id"], (f["name"] or "") + (f"（{len(f['rects'])} 处）" if len(f["rects"]) > 1 else ""), f["draft"], f["actual"], f["where"], done]
                     out.append("| " + " | ".join(ux.flat(c) if c else "-" for c in cells) + " |")
-        if r["extra"]:
-            out += ["", "<details><summary>prefab 有、稿子没对上的图片（仅供参考）</summary>", ""] + [f"- {e}" for e in r["extra"]] + ["", "</details>"]
     return "\n".join(out) + "\n"
 
 
 def compare_pairs(config, page, folder, cache, root, boards, nodes, components, pictures, reports, warnings):
+    seen, used, windows = {}, {}, []  # used 只记稿子内容对得上的 prefab；对上不到一半说明稿子里那块是截图，查不了多余控件
     for pair in config.get("pairs") or []:
         if pair.get("board") not in nodes:
             raise ux.UxError(f"{page} 页没有画板 {pair.get('board')}")
         board, path = nodes[pair["board"]], find_prefab(pair["prefab"], root, page)
         top, controls = prefab_items(path, warnings, pair.get("status", ()))
+        seen.setdefault(path.name, controls)
         window, draft, score = find_window(board, top, controls, components, pair.get("frame"))
         if window is None or not (score or pair.get("frame")):
             warnings.append(f"{path.name}（{top.get('Width')}×{top.get('Height')}）：画板里没找到对得上的窗口。确认画板对不对，或用 frame 指定节点，"
                             f"候选：{'；'.join(windows_in(board, ux.position(board))[:12]) or '无，稿子里可能是整张截图，只能看图比'}")
             continue
         pictures.download(draft)
+        if 2 * sum(1 for m in match(draft, controls) if m[1]) >= len(draft):
+            used.setdefault(path.name, set()).update(covered(draft, controls))
         found, skinned, dynamic = differences(path.name, top, draft, controls, rect(window)[2:], pictures, board)
         picture = f"图-{page}/样式-{path.stem}.png"
         reports.append({"prefab": path.name, "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
                         "items": len(draft), "matched": sum(1 for m in match(draft, controls) if m[1]), "skin": top.get("Filename"),
-                        "skinned": skinned, "dynamic": dynamic, "found": found, "extra": extra_images(draft, controls),
-                        "picture": picture if mark(cache, pair["board"], board, window, found, folder / picture) else None})
+                        "skinned": skinned, "dynamic": dynamic, "found": found, "picture": picture})
+        windows.append((pair["board"], board, window))
+    first = {r["prefab"]: r for r in reversed(reports)}
+    for name, report in first.items():
+        report["found"] += extras(name, seen[name], used[name]) if name in used else []
+    for name in sorted(seen.keys() - used.keys()):
+        buttons = dict.fromkeys(filter(None, (shown_name(c) for c in seen[name] if not c["hidden"] and c["type"] in ("Button", "GroupButton"))))
+        if buttons:
+            warnings.append(f"{name} 没有稿子数据可比，对着稿子的图逐个确认这些按钮该不该有：{'、'.join(buttons)}")
+    if reports:
+        reports[0]["found"] += inconsistent(seen)
+    decisions = config.get("decisions") or {}
+    for report, (board_id, board, window) in zip(reports, windows):
+        left = [f for f in report["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]
+        if not left or not mark(cache, board_id, board, window, left, folder / report["picture"]):
+            report["picture"] = None
 
 
 def run(args):

@@ -29,6 +29,7 @@ SCALE = 2
 MIN_UI_TEXT = 6  # 界面示意里短于这个字数的多是按钮和占位，不强制逐个验收
 LOCKED = ("board", "title", "pre", "steps", "expect", "quote", "from_image")
 PASSED = ("通过", "通过（模拟数据）", "已修复")
+PHASES = ("数据未到", "重复刷新", "切走再切回")  # 用到服务端数据的画板都要验的过程状态
 RESULTS = PASSED + ("不通过", "服务端负责", "没验到", "待确认", "未验")
 RULES = """1. **重点是界面操作逻辑**：点击后去哪、状态怎么变、按钮和弹窗对不对、文字对不对。资源、位置、颜色和字号由 `ux_style.py` 单独比，这里不重复验。
 2. **预期已锁定**：不能为了通过去改预期或原文，觉得预期有错就记“待确认”。
@@ -42,6 +43,11 @@ RULES = """1. **重点是界面操作逻辑**：点击后去哪、状态怎么�
 
 def as_list(value):
     return [value] if isinstance(value, str) else list(value or [])
+
+
+def question(value):
+    """疑问可以只写问题，也可以写成 {"q", "answer", "by", "date"}；统一成后一种。"""
+    return {"q": value} if isinstance(value, str) else value
 
 
 def select_page(data, name):
@@ -111,6 +117,7 @@ def check(doc, boards):
         errors += [f"{label} 引用的不是稿子原文：{q[:40]}" for q in as_list(item.get("quote")) if q not in originals]
         errors += [f"{label} 没有这个小节：{s}" for s in as_list(item.get("sections")) if s not in titles]
         errors += [f"{label} 没有这个问题：{q}" for q in as_list(item.get("ask")) if q not in questions]
+        errors += [f"{label} 的 phases 只能是：{'、'.join(PHASES)}" for p in as_list(item.get("phases")) if p not in PHASES]
         if not (as_list(item.get("quote")) or as_list(item.get("from_image")) or item.get("inferred")):
             errors.append(f"{label} 没有原文依据；是按常理补充的就写 inferred: true")
         result = item.get("result", "未验")
@@ -126,7 +133,22 @@ def check(doc, boards):
                    for t in ux.lines(board) if t not in own and t not in skip]
         errors += [f"{ux.names(board)}：界面文字没有对应条目：{ux.flat(t)[:60]}" for t in dict.fromkeys(board["ui_texts"])
                    if len(t) >= MIN_UI_TEXT and t not in quoted and t not in skip]
-    errors += [f"问题 {q} 没有条目引用" for q in questions if not any(q in as_list(i.get("ask")) for i in items)]
+        rows = [i for i in items if i.get("board") == board_id]
+        if any(i.get("server") for i in rows):
+            skipped = (doc.get("skip_phases") or {}).get(board_id) or {}
+            missing = [p for p in PHASES if not skipped.get(p) and not any(p in as_list(i.get("phases")) for i in rows)]
+            if missing:
+                errors.append(f"{ux.names(board)}：用到服务端数据，缺少过程状态的条目：{'、'.join(missing)}（条目写 phases，不适用的在 skip_phases 写原因）")
+    for q, value in questions.items():
+        value, asked = question(value), [i for i in items if q in as_list(i.get("ask"))]
+        if not asked:
+            errors.append(f"问题 {q} 没有条目引用")
+        if value.get("answer"):
+            errors += [f"问题 {q} 有结论，还要写 {f}" for f in ("by", "date") if not value.get(f)]
+        else:
+            errors += [f"{i['id']} 已判通过，但问题 {q} 还没写结论（answer）" for i in asked if i.get("result") in PASSED]
+    errors += [f"adjustments 第 {k} 条要写 text、by、date" for k, a in enumerate(doc.get("adjustments") or [], 1)
+               if not all(a.get(f) for f in ("text", "by", "date"))]
     return errors
 
 
@@ -200,26 +222,48 @@ def summary(items):
     count = Counter(i.get("result", "未验") for i in items)
     out = ["## 验收结果", "", "，".join(f"{r} {count[r]}" for r in RESULTS if count[r]) + f"，共 {len(items)} 条。"]
     for title, results in (("已修复", ("已修复",)), ("需要你决定", ("待确认", "不通过")), ("没验到", ("没验到",)), ("服务端负责", ("服务端负责",))):
-        rows = [i for i in items if i.get("result") in results]
-        if rows:
-            out += ["", f"### {title}", ""] + [f"- **{i['id']} {i['title']}**（{i['result']}）：{ux.flat(i['note'])}" for i in rows]
+        notes = {}  # 原因相同的合并成一行
+        for i in items:
+            if i.get("result") in results:
+                notes.setdefault(ux.flat(i["note"]), []).append(f"{i['id']} {i['title']}")
+        if notes:
+            out += ["", f"### {title}", ""] + [f"- **{'、'.join(names)}**：{note}" for note, names in notes.items()]
     return out
 
 
+def decided(doc):
+    """已定的结论：答复过的疑问，和用户同意的、与稿子不同的调整。"""
+    rows = [(f"{q} {ux.flat(v['answer'])}", v) for q, v in ((q, question(v)) for q, v in (doc.get("questions") or {}).items()) if v.get("answer")]
+    rows += [(ux.flat(a["text"]), a) for a in doc.get("adjustments") or []]
+    return ["## 已定的结论（按它判断，别改回稿子的样子）", ""] + [f"- {text}（{v['by']}，{v['date']}）" for text, v in rows] + [""] if rows else []
+
+
+def expanded(item):
+    """还要有人看或动手的条目才全文展开；有结论的只留一行，全文在 JSON 里。"""
+    return item.get("result", "未验") not in PASSED + ("服务端负责",)
+
+
 def render(doc, data, key, page, boards, pictures):
-    items, questions = doc["items"], doc.get("questions") or {}
+    items = doc["items"]
+    questions = {q: question(v)["q"] for q, v in (doc.get("questions") or {}).items() if not question(v).get("answer")}
     out = [f"# {data.get('name', key)}：{page} 验收文档", "",
            f"由 `ux_accept.py` 从 `验收-{page}.json` 生成，不要直接改本文件；绑定和结论写进 JSON 后重新生成。",
            f"稿子版本 {data.get('version', '?')}，修改时间 {data.get('lastModified', '?')}，共 {len(items)} 条。", ""]
     if any(i.get("result", "未验") != "未验" for i in items):
         out += summary(items) + [""]
-    out += ["## 验收规则（执行的 AI 先读）", "", RULES, ""]
+    out += decided(doc)
+    if any(map(expanded, items)):
+        out += ["## 验收规则（执行的 AI 先读）", "", RULES, ""]
     if questions:
         out += ["## 稿子没说清的", "", "| 编号 | 问题 | 影响 |", "| --- | --- | --- |"]
         out += [f"| {q} | {ux.flat(t)} | {'、'.join(i['id'] for i in items if q in as_list(i.get('ask')))} |"
-                for q, t in questions.items()]
+                for q, t in questions.items()] + [""]
+    done = [i for i in items if i.get("result") in PASSED[:2]]
+    if done:
+        out += ["## 已通过", "", "操作、预期和绑定见 JSON。", ""] + [
+            f"- {i['id']} {i['title']}" + (f"：{ux.flat(i['note'])}" if i.get("note") else "") for i in done]
     for board_id, board in boards.items():
-        rows = [i for i in items if i["board"] == board_id]
+        rows = [i for i in items if i["board"] == board_id and expanded(i)]
         if not rows:
             continue
         link = f"https://www.figma.com/design/{key}/?node-id={board_id.replace(':', '-')}"
@@ -268,9 +312,10 @@ def run(args):
         return {"ok": False, "error": f"{len(errors)} 处没通过核对", "problems": errors}
     check_lock(doc["items"], folder / f"验收-{page}.lock.json", args.lock)
     scope = doc.get("scope") or list(boards)
-    pictures = crop({b: boards[b] for b in boards if b in scope}, nodes, cache, folder / f"图-{page}", f"图-{page}", data)
+    shown = {i["board"] for i in doc["items"] if expanded(i)}  # 没有展开条目的画板不用裁图
+    pictures = crop({b: boards[b] for b in boards if b in shown}, nodes, cache, folder / f"图-{page}", f"图-{page}", data)
     report = folder / f"验收-{page}.md"
-    workspace.atomic_write(report, render(doc, data, key, page, {b: boards[b] for b in boards if b in scope}, pictures).encode("utf-8"))
+    workspace.atomic_write(report, render(doc, data, key, page, {b: boards[b] for b in boards if b in shown}, pictures).encode("utf-8"))
     return {"report": str(report), "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
             "results": dict(Counter(i.get("result", "未验") for i in doc["items"])),
             "not_in_scope": [ux.names(boards[b]) for b in boards if b not in scope]}

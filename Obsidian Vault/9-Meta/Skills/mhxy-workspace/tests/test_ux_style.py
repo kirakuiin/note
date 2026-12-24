@@ -91,12 +91,13 @@ def test_reports_each_kind_and_keeps_ids(setup, capsys):
     kinds = result(capsys)["prefabs"]["Shop_UI.mhprefab"]["differences"]
     assert kinds == {"资源不同": 1, "文字颜色不同": 2, "字号不同": 1, "位置或尺寸不同": 2, "临时资源": 1}  # 两个格子合并成一条
     report = (folder / "样式-PC.md").read_text(encoding="utf-8")
-    assert "yellow_btn_红按钮" in report and "#732900" in report and "（2 处）" in report
+    assert "| 编号 |" in report and "yellow_btn_红按钮" in report and "#732900" in report and "（2 处）" in report
 
     ident = next(line for line in report.splitlines() if "yellow_btn_红按钮" in line).split("|")[1].strip()
     decisions[ident] = {"result": "待确认"}
     assert run() == 1 and "note" in result(capsys)["error"]
     decisions[ident]["note"] = "蓝色皮肤没有这张"
+    controls["button"]["Font"] = "华康圆体14"
     decisions["S000000"] = {"result": "不是问题", "note": "已经改掉的旧差异"}
     assert run() == 0
     got = result(capsys)
@@ -140,6 +141,32 @@ def test_embedded_panel_is_located_by_content(setup, capsys):
     assert run(width=50, height=50) == 0
     got = result(capsys)
     assert not got["prefabs"] and "候选" in got["warnings"][0] and "弹窗" in got["warnings"][0]
+
+
+def test_reports_controls_missing_from_draft(setup, capsys):
+    """稿子没有的按钮要报；判为不是问题后报告里只计数。隐藏的和叠在同一位置的不报。"""
+    controls, _, decisions, run, folder, _ = setup
+    controls["more"] = control("Button", "More", 220, 150, 60, 23, Filename="a/yellow_btn_黄按钮.tcp", Text="经脉")
+    controls["hide"] = control("Button", "Hide", 220, 180, 60, 15, Filename="a/yellow_btn_黄按钮.tcp", Text="隐藏", Hided=1)
+    controls["icon"] = control("Image", "Icon", 31, 51, 78, 21, Filename="a/光效.tcp")
+    assert run() == 0
+    got = result(capsys)
+    assert got["prefabs"]["Shop_UI.mhprefab"]["differences"] == {"稿子没有、界面多出来": 1}
+    report = (folder / "样式-PC.md").read_text(encoding="utf-8")
+    ident = next(line for line in report.splitlines() if "经脉" in line).split("|")[1].strip()
+    decisions[ident] = {"result": "不是问题", "note": "已定保留"}
+    assert run() == 0 and result(capsys)["open"] == 0
+    report = (folder / "样式-PC.md").read_text(encoding="utf-8")
+    assert "经脉" not in report and "| 1 |" in report
+
+
+def test_icon_groups_compared_across_prefabs():
+    def group(name, *files):
+        return [{"type": "Image", "hidden": False, "path": f"{name}/Icon{k}", "files": [f"n/blue_img_{'底图' * (name == 'D')}{f}.tcp"]} for k, f in enumerate(files)]
+    same = {"A": group("A", "护腕", "项链", "衣物"), "B": group("B", "衣物", "护腕", "项链"), "C": group("C", "剑", "刀", "枪")}
+    assert s.inconsistent(same) == []
+    found = s.inconsistent({**same, "D": group("D", "护腕", "鞋子", "衣物")})
+    assert len(found) == 2 and all("鞋子" in f["draft"] + f["actual"] for f in found)
 
 
 def test_group_button_split_and_resource_names():
