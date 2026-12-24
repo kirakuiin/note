@@ -33,6 +33,10 @@ JSON_LIST_FIELDS = ("svrCoder", "cliCoder", "dutyDesign", "dutyQA")
 # “测试需特别注意”允许的排版标签；其他标签多半是生成内容时混入的残留，保存前必须清掉。
 # 与 references/test-request.md「流程」第 3 步列出的标签一致，修改时两处同步。
 ATTENTION_TAGS = {"p", "br", "ul", "ol", "li", "strong", "b", "em", "i", "span", "font"}
+# “测试需特别注意”由服务端和客户端共用：这一行之前是服务端的内容，之后是客户端的内容。
+CLIENT_MARK = "以下为客户端补充"
+CLIENT_HEADING = f"<p><strong>{CLIENT_MARK}</strong></p>"
+CLIENT_HEADING_RE = re.compile(rf"<p\b[^>]*>(?:(?!</?p\b).)*?{CLIENT_MARK}(?:(?!</?p\b).)*</p>", re.S | re.I)
 
 
 class TestReportError(LoginError):
@@ -111,7 +115,41 @@ def refreshed_fields(info):
     return fields
 
 
-def build_fields(redmine_id, info, existing, patch, cli_cover, attention):
+def merge_attention(current, attention, replace=False):
+    """把客户端内容追加到“测试需特别注意”，保留服务端已写的内容。
+
+    客户端内容放在 CLIENT_HEADING 之后，再次保存时只替换这一行之后的部分，不会重复追加。
+
+    Args:
+        current: 提测单现有内容。
+        attention: 客户端内容；为空时原样保留现有内容。
+        replace: True 时不保留现有内容（用户确认全部是客户端旧内容时才用）。
+
+    Returns:
+        (合并后的内容, 被替换掉的旧内容)；没有替换时后者为空。
+
+    Raises:
+        TestReportError: 客户端内容的中间带有分隔行，说明混入了服务端内容。
+    """
+    current, attention = (current or "").strip(), attention.strip()
+    if not attention:
+        return current, ""
+    heading = CLIENT_HEADING_RE.search(attention)
+    if heading:
+        if heading.start():
+            raise TestReportError(f"“测试需特别注意”文件只写客户端内容，不要包含“{CLIENT_MARK}”之前的服务端内容")
+        attention = attention[heading.end():].strip()
+    old = CLIENT_HEADING_RE.search(current)
+    if replace:
+        server, replaced = "", current
+    elif old:
+        server, replaced = current[:old.start()].strip(), current[old.end():].strip()
+    else:
+        server, replaced = current, ""
+    return "\n".join(part for part in (server, CLIENT_HEADING, attention) if part), replaced
+
+
+def build_fields(redmine_id, info, existing, patch, cli_cover, attention, replace_attention=False):
     """组装保存参数。
 
     新建时以“刷新”结果为基础；更新已有提测单时以原记录为基础，保留 SERVER_FIELDS
@@ -123,7 +161,8 @@ def build_fields(redmine_id, info, existing, patch, cli_cover, attention):
         existing: 已有提测单的字段，新建时为 None。
         patch: Sunshine 打包模板名，同时作为 Patch 地址和 PC 资源地址。
         cli_cover: 客户端覆盖率地址；为空时沿用刷新或原记录中的值。
-        attention: “测试需特别注意”的 HTML；为空时沿用原记录。
+        attention: “测试需特别注意”中客户端部分的 HTML，追加方式见 merge_attention；为空时沿用原记录。
+        replace_attention: 不保留“测试需特别注意”的现有内容。
 
     Raises:
         TestReportError: 必填项缺失（与网页保存前的检查一致）。
@@ -144,7 +183,7 @@ def build_fields(redmine_id, info, existing, patch, cli_cover, attention):
         "coverPath": base.get("coverPath") or SERVER_PLACEHOLDER, "MOScoverPath": base.get("MOScoverPath") or SERVER_PLACEHOLDER,
         "CLIcoverPath": cli_cover or base.get("CLIcoverPath", ""),
         "cli_checked": "on" if str(base.get("cli_checked")).lower() in ("on", "true") else "",
-        "attition": attention or base.get("attition", ""),
+        "attition": merge_attention(base.get("attition"), attention or "", replace_attention)[0],
         "at_content": base.get("at_content", ""), "pro_content": base.get("pro_content", ""),
     }
     missing = [label for label, ok in (
@@ -225,7 +264,8 @@ def main(argv=None):
     parser.add_argument("--test-request-id", help="save：更新已有提测单；省略则新建")
     parser.add_argument("--patch", help="save：Sunshine 打包模板名，同时用于 Patch 地址和 PC 资源地址")
     parser.add_argument("--cli-cover", help="save：客户端覆盖率地址（coverage_query.py 输出的 url）")
-    parser.add_argument("--attention-file", type=Path, help="save：“测试需特别注意”HTML 文件（UTF-8）")
+    parser.add_argument("--attention-file", type=Path, help="save：“测试需特别注意”中客户端部分的 HTML 文件（UTF-8），追加在服务端内容之后")
+    parser.add_argument("--replace-attention", action="store_true", help="save：不保留“测试需特别注意”的现有内容，整段替换")
     parser.add_argument("--apply", action="store_true", help="save：确认后实际保存")
     parser.add_argument("--global-config", "--config", dest="config", type=Path, default=Path.home() / ".mhxy-workspace/config.json")
     args = parser.parse_args(argv)
@@ -246,12 +286,13 @@ def main(argv=None):
         else:
             existing = existing_request(client, args.test_request_id, args.redmine_id) if args.test_request_id else None
             fields = build_fields(args.redmine_id, client.redmine_info(args.redmine_id), existing,
-                                  args.patch, args.cli_cover, attention)
+                                  args.patch, args.cli_cover, attention, args.replace_attention)
             if args.test_request_id:
                 fields["testRequestID"] = args.test_request_id
-            issues = attention_issues(fields["attition"])
+            issues = attention_issues(attention)  # 只检查客户端内容；服务端内容原样保留。
+            replaced = merge_attention((existing or {}).get("attition"), attention, args.replace_attention)[1]
             result = {"applied": args.apply, "mode": "更新" if args.test_request_id else "新建", "fields": fields,
-                      "attention_issues": issues}
+                      "attention_issues": issues, "attention_replaced": replaced}
             if args.apply and issues:
                 raise TestReportError("“测试需特别注意”内容有问题，未保存：" + "；".join(issues))
             if args.apply:

@@ -43,7 +43,7 @@ class TestReportTests(unittest.TestCase):
         self.assertEqual(fields["testRequestID"], "1790135449544")
         for key in ("testPort", "coverPath", "MOScoverPath", "selfTest", "at_content", "pro_content"):
             self.assertEqual(fields[key], EXISTING[key], key)
-        self.assertEqual((fields["patch"], fields["CLIcoverPath"], fields["attition"]), ("新模板", "https://cov/new", "<p>新重点</p>"))
+        self.assertEqual((fields["patch"], fields["CLIcoverPath"], fields["attition"]), ("新模板", "https://cov/new", f"<p>旧重点</p>\n{t.CLIENT_HEADING}\n<p>新重点</p>"))
         self.assertEqual(fields["sysName"], "旧名")
         kept = t.build_fields("838743", INFO, EXISTING, None, None, "")
         self.assertEqual((kept["patch"], kept["CLIcoverPath"], kept["attition"]), ("旧模板", "https://cov/old", "<p>旧重点</p>"))
@@ -125,6 +125,38 @@ class TestReportTests(unittest.TestCase):
         api._read = MagicMock(return_value="null")
         with self.assertRaises(t.TestReportError):
             api.get_request("1")
+
+    def test_attention_appends_after_server_content(self):
+        head = t.CLIENT_HEADING
+        self.assertEqual(t.merge_attention("", "<p>客</p>"), (f"{head}\n<p>客</p>", ""))
+        first, replaced = t.merge_attention("<p>服</p>", "<p>客1</p>")
+        self.assertEqual((first, replaced), (f"<p>服</p>\n{head}\n<p>客1</p>", ""))
+        # 再次保存只替换客户端部分；网页编辑器改写过分隔行的样式也能识别；文件自带分隔行时不重复。
+        for current in (first, first.replace(head, '<p style="x"><b><span>以下为客户端补充</span></b><br></p>')):
+            for new in ("<p>客2</p>", f"{head}\n<p>客2</p>"):
+                self.assertEqual(t.merge_attention(current, new), (f"<p>服</p>\n{head}\n<p>客2</p>", "<p>客1</p>"))
+        self.assertEqual(t.merge_attention(first, ""), (first, ""))
+        self.assertEqual(t.merge_attention("<p>旧</p>", "<p>客</p>", replace=True), (f"{head}\n<p>客</p>", "<p>旧</p>"))
+        with self.assertRaises(t.TestReportError):
+            t.merge_attention("<p>服</p>", first)
+
+    def test_save_keeps_server_attention_and_reports_replaced(self):
+        client = MagicMock()
+        client.redmine_info.return_value = INFO
+        client.save.return_value = "1790135449544"
+        server = "<div>服务端<a href='x'>链接</a></div>"
+        client.get_request.return_value = {**EXISTING, "attition": f"{server}\n{t.CLIENT_HEADING}\n<p>旧</p>"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "attention.html"
+            argv = ["save", "--redmine-id", "838743", "--test-request-id", "1790135449544", "--attention-file", str(path), "--apply"]
+            path.write_text("<p>新</p>", encoding="utf-8")
+            code, result, _, _ = self.run_main(argv, client)
+            self.assertEqual((code, result["attention_replaced"], result["attention_issues"]), (0, "<p>旧</p>", []))
+            self.assertEqual(client.save.call_args.args[0]["attition"], f"{server}\n{t.CLIENT_HEADING}\n<p>新</p>")
+            client.save.reset_mock()
+            path.write_text("<div>新</div>", encoding="utf-8")
+            self.assertEqual(self.run_main(argv, client)[0], 1)
+            client.save.assert_not_called()
 
     def test_attention_html_check(self):
         self.assertEqual(t.attention_issues("<p>回归慧根<br/>测一下<strong>蓝耗</strong></p><ul><li>a</li></ul>"), [])
