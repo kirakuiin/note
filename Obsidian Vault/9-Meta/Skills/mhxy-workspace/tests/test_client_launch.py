@@ -360,6 +360,22 @@ class ClientLaunchTests(unittest.TestCase):
             c.check_client_platform(odd, "pc")
         self.assertEqual(error.exception.code, "platform_unknown")
 
+    def test_diagnose_login(self):
+        self.assertEqual(c.diagnose_login(self.base, 7), [])
+        (self.base / "Log").mkdir()
+        (self.base / "Log" / "log_7.txt").write_bytes("CDlgError:版本号不匹配\r\nS_LOGIN_ERROR 9".encode("gbk"))
+        (self.base / "xy1.ini").write_bytes("[Net]\r\nloginseq = 9\r\n[Setting]\r\nloginseq = 1\r\n".encode("gbk"))
+        found = c.diagnose_login(self.base, 7)
+        self.assertEqual([item["found"] for item in found],
+                         [["S_LOGIN_ERROR 9", "CDlgError:版本号不匹配"], ["loginseq = 1"]])
+
+    def test_failure_output_has_advice(self):
+        error = c.LaunchError("占满", "all_occupied")
+        with patch.object(c, "auto_reap", return_value=None), patch.object(c, "launch", side_effect=error), \
+                patch.object(sys, "argv", ["client_launch.py", "launch"]), patch("builtins.print") as output:
+            self.assertEqual(c.main(), 1)
+        self.assertEqual(json.loads(output.call_args[0][0])["advice"], c.ADVICE["all_occupied"])
+
     def test_launch_stops_on_platform_mismatch(self):
         (self.base / "mhmain.exe").write_bytes(b"")
         (self.base / "update.ini").write_text(HT_INI, encoding="utf-8")

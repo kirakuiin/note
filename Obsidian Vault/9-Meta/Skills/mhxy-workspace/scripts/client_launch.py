@@ -78,6 +78,30 @@ OWNER_ENV = "MHXY_CLIENT_OWNER"  # 发起方（如 popo-agent-service 的 issue:
 QUIT_CODE = ('(lambda o, a: (a.quit_game(1), "quit")[1] if o.getpid() == {pid} else "pid_mismatch")'
              '(__import__("os"), __import__("C_app"))')
 
+# 失败码 → 怎么处理，随报错一起输出（advice）。都不要重试或换方式启动
+RUN_DOCTOR = "运行 doctor，把其中的 fix 交给用户（install 和录入密码要用户在管理员终端或交互终端执行）"
+ADVICE = {
+    "launch_busy": "报告用户",
+    "all_occupied": "报告各账号所在设备（occupied），请用户关掉一个或添加账号",
+    "platform_mismatch": "报告用户；把目录同步回要求的版本要用户确认（目录里放了指向 xyq_ht 的 cloud_inner.json 再同步，"
+                         "就会变成互通版）",
+    "platform_unknown": "请用户检查该目录是否完整同步",
+    "bad_workspace": "告诉用户，由用户决定怎么调整；_test/mhimage.wdf 不要自行移走或删除",
+    "server_invalid": "向用户问具体编号，不要替用户编",
+    "server_ambiguous": "把 candidates 给用户选",
+    "server_not_found": "向用户问完整的服务器名",
+    "need_accounts": RUN_DOCTOR, "task_failed": RUN_DOCTOR, "task_no_result": RUN_DOCTOR, "launcher_error": RUN_DOCTOR,
+    "device_timeout": "按 diagnosis 处理；为空时看日志，查不出就报告用户。收集完日志再 close --pid，报告里写进程号和日志位置",
+}
+# 登录失败时日志里的特征 → (原因, 处理)
+LOGIN_FAILURES = (
+    (("CDlgError:服务器信息不正确",), "login_server 不是真实的服务器名", "问用户具体服务器名，重设 login_server"),
+    (("S_LOGIN_ERROR 9", "CDlgError:版本号不匹配"), "客户端版本与服务器不符，且没打开跳过版本检查",
+     "见 game-debugging.md「自动启动客户端」的跳过版本检查"),
+    (("S_MOBILE_ERROR:105",), "未查清；可能是账号在该服务器上没有角色",
+     "问用户该服务器上哪个账号有角色，或换用已能登录的服务器"),
+)
+
 
 class LaunchError(Exception):
     def __init__(self, message, code="error", **detail):
@@ -263,6 +287,33 @@ def client_platform(client_dir):
     if setting.get("Arch", "").strip().upper() in ("X64", "X86"):
         return "pc"
     return None
+
+
+def diagnose_login(client, pid):
+    """登录超时后查原因：日志里的已知报错，以及 xy1.ini 是否勾选了“新登录启动”。只读。"""
+    found = []
+    try:
+        log = (Path(client) / "Log" / f"log_{pid}.txt").read_bytes()
+    except OSError:
+        log = b""
+    for marks, reason, fix in LOGIN_FAILURES:
+        hits = [mark for mark in marks if mark.encode("utf-8") in log or mark.encode("gbk") in log]
+        if hits:
+            found.append({"found": hits, "reason": reason, "fix": fix})
+    try:
+        ini = (Path(client) / "xy1.ini").read_bytes().decode("gbk", errors="replace")
+    except OSError:
+        ini = ""
+    section = None
+    for line in ini.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line.lower()
+        key, _, value = line.partition("=")
+        if section == "[setting]" and key.strip().lower() == "loginseq" and value.strip() != "2":
+            found.append({"found": [line], "reason": "客户端勾选了“新登录启动”，自动登录只走老登录流程",
+                          "fix": "请用户在登录界面取消勾选"})
+    return found
 
 
 def check_client_platform(client, platform):
@@ -705,7 +756,8 @@ def start_client(plan, devices, root, owner, timeout):
             continue
     raise LaunchError(f"{timeout} 秒内没有等到账号 {account} 登录、且加载当前工作区源码的新设备：检查客户端是否停在登录界面或报错，"
                       f"日志见 {client}/Log/ 中进程号 {plan['pid']} 对应的文件；收集完日志后用 close --pid "
-                      f"{plan['pid']} 关闭", "device_timeout", **plan)
+                      f"{plan['pid']} 关闭", "device_timeout",
+                      diagnosis=diagnose_login(client, plan["pid"]), **plan)
 
 
 def select(root, global_config, platform="pc", timeout=240, dry_run=False, server=None, owner=None):
@@ -930,6 +982,8 @@ def main():
         return 0 if result.get("ok", True) else 1
     except LaunchError as error:
         output = {"error": str(error), "code": error.code, **error.detail}
+        if error.code in ADVICE:
+            output["advice"] = ADVICE[error.code]
         if reaped is not None:
             output["reap"] = reaped
         print(json.dumps(output, ensure_ascii=False, indent=2))

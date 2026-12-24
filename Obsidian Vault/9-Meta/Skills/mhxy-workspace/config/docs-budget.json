@@ -1,10 +1,6 @@
 {
   "default": 7000,
   "files": {
-    "references/cli.md": 7301,
-    "references/game-debugging.md": 18501,
-    "references/svn-commit.md": 8451,
-    "references/unattended.md": 8440,
-    "references/workspace-management.md": 10399
+    "references/game-debugging.md": 10384
   }
 }
