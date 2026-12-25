@@ -85,7 +85,7 @@ def draft_items(window, components):
         if node["type"] == "INSTANCE":
             chain = chain + [node]
         if node["type"] == "TEXT" and node["characters"].strip():
-            items.append({"kind": "text", "id": node["id"], "rect": rect(node, origin), "text": node["characters"].strip(),
+            items.append({"kind": "text", "id": node["id"], "align": (node.get("style") or {}).get("textAlignHorizontal"), "rect": rect(node, origin), "text": node["characters"].strip(),
                           "colors": text_colors(node), "size": (node.get("style") or {}).get("fontSize")})
         elif paint(node).get("type") == "IMAGE":
             pieces = [c for c in (parent or node).get("children", []) if c["name"].startswith("Rectangle") and paint(c).get("type") == "IMAGE"]

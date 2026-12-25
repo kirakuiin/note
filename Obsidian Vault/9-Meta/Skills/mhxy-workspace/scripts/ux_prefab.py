@@ -2,17 +2,22 @@
 """由交互稿做 prefab 时能用脚本完成的部分：拷贝来源界面并改名、由稿子生成初版、结构检查。流程见 references/ux-prefab.md。
 
   copy   把来源 prefab 和它引用的子面板拷到自己的工程，统一改名，引用改指自己的工程；不覆盖已有文件。
-  draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转，图片只建能认出资源的，其余列出名字和位置。
+  draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转；图片先按名字、再按图找资源，
+         九宫格查工程的表；找不到的列出名字和位置。按图找的结果拼成一张核对图。第一次查要几分钟，放后台跑。
   check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --pc 时再查互通端缺了哪些控件。
 
 prefab 正在编辑器里打开时不能从外面写，先切到别的文件。退出码：0 成功；1 失败或检查有问题。
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,7 +25,6 @@ import ux_accept as accept  # noqa: E402
 import ux_split as ux  # noqa: E402
 import ux_style as style  # noqa: E402
 import workspace  # noqa: E402
-
 
 
 # ---------- 读写 ----------
@@ -194,6 +198,7 @@ FIELDS = {  # 类型: (编辑器组件的默认字段, 运行时控件的默认�
     "Image": ({"Color": 0xFFFFFF}, {"Color": 0xFFFFFF, "MaskFilepath": ""}),
     "RichLabel": ({"EdgeColor": 0, "EdgeLen": 0, "TextStyle": 2, "StaticStyle": True, "Space": 4, "FontSpace": 0, "Align": 0,
                    "AutoCreateFont": True, "AutoResetHeight": False},) * 2}
+ALIGN = {"CENTER": 1, "RIGHT": 2}
 TITLE_BAR = 45  # 窗口皮肤自己画的顶条高度
 
 
@@ -207,6 +212,7 @@ class Builder:
         main = {k: v for k, v in source["mhxy_data"]["MainMap"].items() if k not in ("ObjList", "Status3") and not isinstance(v, dict)}
         main.update(Width=size[0], Height=size[1], SizeDelta=[float(size[0]), float(size[1])], ObjList=[])
         next(o for o in kept if o["type_name"] == "UITransform")["size"] = {"x": float(size[0]), "y": float(size[1])}
+        root["name"] = main["Name"] = re.sub(r"^.*?_(Dialog|Panel)_|_UI$", "", name)
         root.update(component_list=[o["fuid"] for o in kept], child_list=[])
         source["objects"] = [root, *kept]
         source["mhxy_data"].update(Name=f"{name}.mhprefab", MainMap=main)
@@ -236,18 +242,107 @@ class Builder:
         return node, made
 
 
-def grids(folder):
-    """同目录的 prefab 里每张图怎么拉伸：{图片: (Flag, GridOffset)}，取用得最多的。"""
-    seen = {}
-    for path in Path(folder).glob("*.mhprefab"):
-        try:
-            objects = load(path)[0]["objects"]
-        except ux.UxError:
-            continue
-        for o in objects:
-            if o.get("type_name") == "MVImage" and o.get("Filename") and "Flag" in o:
-                seen.setdefault(Path(o["Filename"]).name, Counter())[o["Flag"], json.dumps(o.get("GridOffset"))] += 1
-    return {name: (c.most_common(1)[0][0][0], json.loads(c.most_common(1)[0][0][1])) for name, c in seen.items()}
+def grids(root, page):
+    """工程里的九宫格表：{资源名: [左, 右, 上, 下]}；互通端有单独一份，优先用。"""
+    path = root / "share" / "ui_data" / "infovstylegrid_share.py"
+    try:
+        shared, _, mobile = path.read_text(encoding="utf-8", errors="replace").partition("HTGridTableDic")
+    except OSError:
+        return {}
+    return {name.lower(): [int(v) for v in values.split(",")[:4]] for text in ([shared, mobile] if page == "HT" else [shared])
+            for name, values in re.findall(r'^\s*"([^"]+)"\s*:\s*\((\s*\d+\s*(?:,\s*\d+\s*){3,})', text, re.M)}
+
+
+def merge_slices(items):
+    """稿子把一张图切成 9 块或 3 块、每块都放原图的，合回一张。"""
+    result, i = [], 0
+    while i < len(items):
+        for count in (9, 3):
+            run = items[i:i + count]
+            if len(run) < count or not run[0].get("look") or any(r.get("look") != run[0]["look"] for r in run):
+                continue
+            left, top = min(r["rect"][0] for r in run), min(r["rect"][1] for r in run)
+            width, height = max(r["rect"][0] + r["rect"][2] for r in run) - left, max(r["rect"][1] + r["rect"][3] for r in run) - top
+            sides = {round(r["rect"][0]) for r in run}, {round(r["rect"][1]) for r in run}
+            if len(sides[0]) * len(sides[1]) == count and abs(sum(r["rect"][2] * r["rect"][3] for r in run) - width * height) < 0.03 * width * height:
+                result.append({**run[0], "rect": (left, top, width, height)})
+                i += count
+                break
+        else:
+            result.append(items[i])
+            i += 1
+    return result
+
+
+def stretch(size, box, grid):
+    """按原图和显示的大小算拉伸：(Flag, GridOffset)；Flag 1 拉宽、2 拉高、3 都拉。"""
+    flag = (abs(size[0] - box[0]) > style.MOVE) + 2 * (abs(size[1] - box[1]) > style.MOVE)
+    return flag, dict(zip(("left", "right", "top", "bottom"), grid)) if flag and grid else None
+
+
+FINDER = Path(os.environ.get("MHXY_TCP_SIMILARITY", r"P:\pencil_res\client_tool\tcp_similarity"))  # 组内共用的按图找资源库，只查询
+QUERY = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from tcp_similarity_api import find_similar_resources
+for path in sys.argv[3:]:
+    try:
+        found = find_similar_resources(path, platform=sys.argv[2], include_candidates=True, limit=8)
+    except ValueError:
+        found = []
+    print(json.dumps([path, [[m["path"], bool(m.get("confirmed", m["level"] < 4)), m.get("margins")] for m in found]]), flush=True)
+"""
+
+
+def find(images, page, folder, warnings):
+    """按图找资源。images 是 {指纹: 图}；返回 {指纹: [[资源, 是否确定, 九宫格]]}，查过的记在 folder，中断后接着查。"""
+    record = folder / f"资源-{page}.json"
+    known = json.loads(record.read_bytes()) if record.is_file() else {}
+    missing = {h: image for h, image in images.items() if h not in known}
+    if not missing:
+        return known
+    python = FINDER / "runtime" / "python.exe"
+    if not python.is_file():
+        warnings.append(f"没有按图找资源的工具（{FINDER}），只按名字认")
+        return known
+    with tempfile.TemporaryDirectory() as temporary:
+        paths = []
+        for h, image in missing.items():
+            paths.append(str(Path(temporary) / f"{h}.png"))
+            image.save(paths[-1])
+        environment = {**os.environ, "TCP_SIMILARITY_VERIFY_BUDGET": "256"}
+        with subprocess.Popen([str(python), "-B", "-X", "utf8", "-c", QUERY, str(FINDER), page, *paths], env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8") as process:
+            for line in process.stdout:
+                path, found = json.loads(line)
+                known[Path(path).stem] = [[re.split(r"[\\/]wzife(?:_ht)?[\\/]", p)[-1].replace("\\", "/"), sure, margins] for p, sure, margins in found]
+                workspace.atomic_write(record, json.dumps(known, ensure_ascii=False).encode("utf-8"))
+        if process.returncode:
+            warnings.append("按图找资源中途失败，没查到的只按名字认；重跑会接着查")
+    return known
+
+
+def choose(found, pictures):
+    """从候选里挑：不要临时资源和工程里没有的；先看确定的，再看通用目录的。"""
+    usable = [f for f in found if not f[0].startswith("linshi/") and pictures.tcp(f[0])]
+    return min(usable, key=lambda f: (not f[1], not f[0].startswith(style.COMMON)), default=None)
+
+
+def sheet(pairs, pictures, path):
+    """稿子的图和找到的资源左右并排，一张图看完。pairs：[(序号, 稿子图, 资源)]。"""
+    from PIL import ImageDraw
+    columns, width, height = 5, 230, 90
+    page = pictures.image.new("RGB", (columns * width, -(-len(pairs) // columns) * height), (90, 110, 130))
+    for i, (label, image, file) in enumerate(pairs):
+        x, y = i % columns * width, i // columns * height
+        ImageDraw.Draw(page).text((x + 4, y + 2), label, fill="white")
+        for offset, picture in ((4, image), (118, pictures.tcp(file)[0])):
+            small = picture.copy()
+            small.thumbnail((105, 68))
+            page.paste(small, (x + offset, y + 16), small)
+    path.parent.mkdir(exist_ok=True)
+    page.save(path)
+    return str(path)
 
 
 def panels_of(window, chosen):
@@ -262,7 +357,7 @@ def panels_of(window, chosen):
 
 
 def draft(args):
-    """由稿子的一个窗口生成初版：文字全部生成，图片只建能认出资源的，认不出的列出名字和位置。"""
+    """由稿子的一个窗口生成初版：文字全部生成，图片只建找到资源的，找不到的列出名字和位置。"""
     key, _ = ux.parse_link(args.link)
     root, personal, global_config = workspace.paths(args.root, args.global_config)
     workspace.require_initialized(root)
@@ -280,7 +375,7 @@ def draft(args):
     if not target.parent.is_dir():
         raise ux.UxError(f"目标工程目录不存在：{target.parent}；放哪里先问用户")
     size = [round(v) for v in style.rect(window)[2:]]
-    builder, warnings, stretch = Builder(template, args.name, size), [], grids(template.parent)
+    builder, warnings, table = Builder(template, args.name, size), [], grids(root, args.page)
     if builder.data["mhxy_data"].get("ResourceMode") != args.page:
         raise ux.UxError(f"模板是 {builder.data['mhxy_data'].get('ResourceMode')} 的界面，要做的是 {args.page}")
     font = next((re.sub(r"\d+$", "", json.loads(f'"{f}"')) for f in re.findall(r'"Font"\s*:\s*"([^"]+)"', builder.text)), None)
@@ -300,8 +395,18 @@ def draft(args):
     components = (data.get("components") or {}, data.get("componentSets") or {})
     pictures = style.Pictures(key, cache / key, args.page, root, workspace.load_config(args.root, args.global_config), warnings)
     todo, missing, texts, images, skipped, titled = [], {}, 0, 0, [], False
+    pairs, numbers = [], {}
     try:
-        for item in style.draft_items(window, components):
+        items = style.draft_items(window, components)
+        pictures.download(items)
+        looks = {}
+        for item in items:
+            image = pictures.original(item["node"]) if item["kind"] == "image" and pictures.core and not pictures.suggest(item["names"]) else None
+            if image and min(image.size) > 3:
+                item["look"] = hashlib.md5(repr(image.size).encode() + image.tobytes()).hexdigest()
+                looks[item["look"]] = image
+        known = find(looks, args.page, cache / key, warnings) if looks else {}
+        for item in merge_slices(items):
             x, y, width, height = item["rect"]
             if skin and item["kind"] == "image" and (style.overlap(item["rect"], (0, 0, *size)) > 0.8 or y < TITLE_BAR and height <= 40):
                 skipped.append(style.plain_name(item))
@@ -315,28 +420,35 @@ def draft(args):
             if item["kind"] == "text":
                 texts += 1
                 value = {"Text": item["text"].replace("\n", "#r"), "Font": f"{font}{round(item['size'] or 14)}",
-                         "Color": int((item["colors"] or ["#000000"])[0][1:], 16)}
+                         "Color": int((item["colors"] or ["#000000"])[0][1:], 16),
+                         "Align": ALIGN.get(item["align"], 0)}
                 builder.add(parent, "RichLabel", f"Label{texts}", box, value, {**value, "BoundHeight": round(height)})
                 if len(item["colors"]) > 1:
                     todo.append(f"Label{texts}：“{ux.flat(item['text'])[:20]}”有几种颜色 {'、'.join(item['colors'])}，用 #c 颜色码补")
                 continue
-            file = pictures.suggest(item["names"])
+            file, margins, hit = pictures.suggest(item["names"]), None, None
+            if not file and (hit := choose(known.get(item.get("look"), []), pictures)):
+                file, _, margins = hit
             if not file:
                 missing.setdefault(re.sub(r"[_\s\d]+$", "", style.plain_name(item)), []).append("%d,%d %d×%d" % (x, y, width, height))
                 continue
             images += 1
             name = f"Image{images}"
-            flag, offset = stretch.get(Path(file).name, (0, None))
+            if hit and item["look"] not in numbers:
+                numbers[item["look"]] = file
+                pairs.append((name + ("" if hit[1] else " ?"), looks[item["look"]], file))
+            frames, grid = pictures.tcp(file), table.get(file[:-4].lower()) or (margins and [margins[k] for k in ("left", "right", "top", "bottom")])
+            flag, offset = stretch(frames[0].size, (width, height), grid) if frames else (0, None)
             extra = {"Flag": flag}
             builder.add(parent, "Image", name, box, {"Filename": f"wzife/{file}", **extra, **({"GridOffset": offset} if offset else {})},
                         {"Filename": file, **extra})
-            where = "%s（%d,%d %d×%d）" % (name, x, y, width, height)
-            if Path(file).name not in stretch and (frames := pictures.tcp(file)) and max(abs(frames[0].width - width), abs(frames[0].height - height)) > style.MOVE:
-                todo.append(f"{where}：原图 {frames[0].width}×{frames[0].height}，要设九宫格")
+            if flag and not offset:
+                todo.append("%s（%d,%d %d×%d）：原图 %d×%d，表里没有九宫格" % (name, x, y, width, height, *frames[0].size))
+        look = sheet(pairs, pictures, root / workspace.DIRECTORY / "figma" / key / f"图-{args.page}" / f"资源-{args.name}.png") if pairs else None
     finally:
         pictures.close()
     target.write_bytes(dump(builder.data, builder.text))
-    return {"file": str(target), "texts": texts, "images": images, "skin_drawn": skipped, "todo": todo,
+    return {"file": str(target), "texts": texts, "images": images, "check_picture": look, "skin_drawn": skipped, "todo": todo,
             "images_not_made": {name: spots[:3] + ([f"共 {len(spots)} 处"] if len(spots) > 3 else []) for name, spots in missing.items()}, "warnings": warnings}
 
 

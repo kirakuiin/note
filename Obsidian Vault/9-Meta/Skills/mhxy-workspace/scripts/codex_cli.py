@@ -20,7 +20,7 @@ import client_registry  # noqa: E402
 
 SKILL = Path(__file__).resolve().parents[1]
 TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
-KINDS = ("investigate", "review", "test", "build")
+KINDS = ("investigate", "review", "test")
 MODEL = "gemini-4-neon"
 EFFORT = "high"
 # 按任务类型的默认模型和推理强度：review 用 gpt-6.3-astra medium（用户 2026-12-17 指定）；
@@ -32,7 +32,6 @@ RELEASE_GRACE = 5  # release 等待监控、CLI 进程退出的秒数；正常�
 NATIVE = "native"  # lock 建立的设备锁任务：原生 verifier 占用设备，没有监控和 CLI 进程。
 GUARD = "MHXY_CODEX_CHILD"
 GAME_URL = "https://mh-game-mcp.eros.nie.netease.com/mcp"
-BUILD_MCP = ("neox-editor",)  # build 另可接入的服务：界面编辑器
 READ_ONLY_MCP = ("codeviewer-mcp", "expert_knowledge")  # investigate 可接入的只读 MCP 服务；review 不接入 MCP。
 PROVIDER_KEYS = ("model_provider", "model_providers", "model_catalog_json")
 LEVELS = ["必须修改", "建议修改", "疑问"]
@@ -63,8 +62,6 @@ SCHEMAS = {
                 candidates={"type": "array", "items": obj(
                     kind={"type": "string", "enum": ["preset", "clean_ui", "template", "step"]},
                     content={"type": "string"}, runs={"type": "integer"}, note={"type": "string"})}),
-    "build": obj(status={"type": "string", "enum": ["done", "blocked"]}, summary={"type": "string"},
-                 files=STRINGS, checks=STRINGS, unverified=STRINGS, questions=STRINGS),
 }
 
 ROLE = {
@@ -79,13 +76,9 @@ ROLE = {
              "不能把发送成功或覆盖率百分比当作测试通过。"
              "这次自己写的、可能复用的等待条件、新弹窗的关闭方式、造局步骤或用例片段写进 candidates，"
              "注明在真机上跑通的次数；没有就给空列表。"),
-    "build": ("你是实施者，只写 write_dirs 里的目录；任务列了 files 时只改这些文件，要改别的就停下返回 blocked。"
-              "不执行会改动版本库的 SVN 命令，不还原或覆盖别人的改动，不操作游戏客户端。"
-              "任务给了检查命令时改到通过再返回，不改检查脚本。files 列出实际写过的文件，checks 写跑过的检查和结果，"
-              "没查到的写进 unverified，要用户定的写进 questions，每条带推荐答案；不自己替用户定。"),
 }
 DEFAULT_REFS = {"investigate": [], "review": ["code-review.md", "engineering-principles.md"],
-                "test": ["cli.md", "game-debugging.md", "exec-check.md"], "build": []}
+                "test": ["cli.md", "game-debugging.md", "exec-check.md"]}
 COMMON = ("你是被委派的执行者，不是顶层主会话：不得派生、调用或者请求新的子代理，"
           "不得运行 codex 或 codex_cli.py，不与用户核对需求。"
           "AGENTS.md 受管区段中的「会话开始」「开发流程」「按需读取」是主会话规则，你不执行；"
@@ -139,18 +132,6 @@ def checked_directory(path, base):
             break
     if path.resolve() == base:
         raise ValueError("write_dirs 必须是辅助目录的子目录")
-    return path
-
-
-def build_directory(path, root):
-    """build 能写的目录：项目里的某个子目录，或项目外的界面工程（*.nxgui、*.ui）；必须已存在，不能是整个项目。"""
-    path = Path(path)
-    if not path.is_absolute() or not path.is_dir():
-        raise ValueError(f"write_dirs 要写已存在目录的绝对路径：{path}")
-    path = path.resolve()
-    inside = path != root and path.is_relative_to(root) and ".svn" not in path.parts
-    if not inside and path.suffix not in (".nxgui", ".ui"):
-        raise ValueError(f"write_dirs 只能是项目里的子目录，或 .nxgui、.ui 界面工程目录：{path}")
     return path
 
 
@@ -348,7 +329,7 @@ def cli_command(job, task, state):
     config = user_config()
     kind = state["kind"]
     model = state.get("model", MODEL)
-    sandbox = "workspace-write" if kind in ("test", "build") else "read-only"
+    sandbox = "workspace-write" if kind == "test" else "read-only"
     options = ["--ignore-user-config", "--skip-git-repo-check", "-m", model,
                "-c", f'model_reasoning_effort="{state.get("effort", EFFORT)}"', "-c", 'approval_policy="never"',
                "-c", f'sandbox_mode="{sandbox}"', "-c", "agents.enabled=false",
@@ -370,7 +351,7 @@ def cli_command(job, task, state):
     if state.get("resume_session"):
         # resume 不接受 --sandbox／-C：沙箱用 -c 覆盖，目录由进程 cwd 决定。
         return cli_prefix() + ["exec", "resume", *options, state["resume_session"], "-"]
-    options += ["--sandbox", sandbox, "-C", str(state.get("cwd", job) if kind == "build" else job if kind == "test" else state["root"])]
+    options += ["--sandbox", sandbox, "-C", str(job if kind == "test" else state["root"])]
     for directory in task.get("write_dirs", []):
         options += ["--add-dir", directory]
     return cli_prefix() + ["exec", *options, "-"]
@@ -570,7 +551,7 @@ def acquire_lock(devid, job):
 def prepare(root, kind, task, resume):
     """校验任务文件，补齐 kind 相关字段；返回 (task, 续接的会话 ID)。"""
     if kind not in KINDS:
-        raise ValueError("kind 必须是 " + "、".join(KINDS))
+        raise ValueError("kind 必须是 investigate、review 或 test")
     if not isinstance(task, dict) or not isinstance(task.get("instructions"), str) or not task["instructions"].strip():
         raise ValueError("任务必须有 instructions")
     session = None
@@ -586,16 +567,8 @@ def prepare(root, kind, task, resume):
             raise ValueError("test 任务必须有已选定的非空 devid")
         base = root / ".mhxy-workspace"
         task["write_dirs"] = [str(checked_directory(Path(p), base)) for p in task.get("write_dirs", [])]
-    elif kind == "build":
-        if task.get("devid"):
-            raise ValueError("只有 test 任务可以设置 devid")
-        task["write_dirs"] = [str(build_directory(p, root)) for p in task.get("write_dirs") or []]
-        if not task["write_dirs"]:
-            raise ValueError("build 任务必须列出 write_dirs")
-        if not isinstance(task.get("mcp_tools") or {}, dict) or set(task.get("mcp_tools") or {}) - set(READ_ONLY_MCP + BUILD_MCP):
-            raise ValueError("build 只能接入 " + "、".join(READ_ONLY_MCP + BUILD_MCP))
     elif task.get("write_dirs") or task.get("devid"):
-        raise ValueError("只有 test、build 任务可以设置 write_dirs，只有 test 可以设置 devid")
+        raise ValueError("只有 test 任务可以设置 devid 和 write_dirs")
     else:
         tools = task.get("mcp_tools") or {}
         allowed = READ_ONLY_MCP if kind == "investigate" else ()
@@ -638,7 +611,7 @@ def start(root, kind, task_file, resume=None, model=None, effort=None):
             prompt = "这是同一审查会话的下一轮。按新的任务说明重新审查，重点检查上轮意见的处理。\n" + prompt
         (job / "prompt.txt").write_text(prompt, encoding="utf-8")
         state = {"job": str(job), "kind": kind, "status": "starting", "model": model, "effort": effort,
-                 "root": str(root), "cwd": str(job if kind in ("test", "build") else root),
+                 "root": str(root), "cwd": str(job if kind == "test" else root),
                  "idle_seconds": IDLE_SECONDS, "started_at": time.time()}
         if session:
             state.update(resume_session=session, resume_from=str(Path(resume).resolve()))

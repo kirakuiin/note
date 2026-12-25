@@ -11,7 +11,6 @@
 | investigate | 讨论需求时读代码、还原执行路径、确认影响范围 | 只读，可开放列出的只读 MCP 工具 |
 | review | 第 4 步 Codex review，见 [code-review.md](code-review.md) | 只读，不接入 MCP |
 | test | 第 5 步真机自检，默认做改动执行检查（[exec-check.md](exec-check.md)）；客户端操作、Mock 和恢复按 [game-debugging.md](game-debugging.md) | 只写 `.mhxy-workspace/` 内的测试目录，只开放列出的 MCP 工具；命令可以联网 |
-| build | 交互稿流程里写需求文档、做界面、写代码，任务由 `ux_flow.py task` 生成，见 [ux-flow.md](ux-flow.md) | 只写任务的 `write_dirs`；可接入 `neox-editor` |
 
 - 受委派方是执行者：不得派生、调用或者请求新的子代理，不与用户核对需求；需要用户判断的事项写进结果返回。
 - 项目 AGENTS.md 受管区段中的「会话开始」「开发流程」「按需读取」是主会话规则，执行者不执行，只遵守「项目约定」「边界」和任务给的 references。
@@ -53,7 +52,6 @@
 | investigate | `conclusion`；`evidence`，每条“文件:行号 —— 说明”；`uncertainties`，未确认的事项和最快的验证方法 |
 | review | `summary`；`items`，每条有 `level`（必须修改／建议修改／疑问）、`location`（文件:行号）、`problem`、`basis`、`suggestion`。脚本另给 `formatted` 和 `must_fix` 条数 |
 | test | `status`（passed／failed／blocked）、`cases`、`errors`、`unverified`、`restoration`（restored／unknown／not_needed）、`executed`（复现清单：实际执行的命令、GM 指令；用了执行器时写用例文件和报告路径）、`candidates`（候选原语，没有时为空列表；每条 `kind`：`preset` 等待条件／`clean_ui` 弹窗关闭方式／`template` 造局或整段用例／`step` 新步骤类型，`content` 表达式或代码，`runs` 真机跑通次数（整数），`note` 用途、适用范围和报告路径） |
-| build | `status`（done／blocked）、`summary`、`files`、`checks`、`unverified`、`questions` |
 
 - 只看结果内容下结论。退出码为 0、任务 `completed` 都不等于调查正确、审查通过或测试通过；没有完整结果、模型或工具失败都不算通过。
 - 结果是证据，不是结论：主会话逐条核对后再采纳，review 意见的处理见 code-review.md。
@@ -71,7 +69,7 @@
 ## Claude 主会话
 
 ```text
-python -X utf8 "<skill>/scripts/codex_cli.py" start --root "<项目>" --kind <investigate|review|test|build> --task-file "<任务.json>" [--resume "<上一轮 review 任务目录>"] [--model <模型>] [--effort <强度>]
+python -X utf8 "<skill>/scripts/codex_cli.py" start --root "<项目>" --kind <investigate|review|test> --task-file "<任务.json>" [--resume "<上一轮 review 任务目录>"] [--model <模型>] [--effort <强度>]
 python -X utf8 "<skill>/scripts/codex_cli.py" wait --job "<任务目录>" --timeout 3600
 python -X utf8 "<skill>/scripts/codex_cli.py" <status|cancel> --job "<任务目录>"
 python -X utf8 "<skill>/scripts/codex_cli.py" release --job "<任务目录>" --restored

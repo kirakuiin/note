@@ -86,7 +86,7 @@ def misquoted(boards, files):
     wrong = []
     for path in files:
         for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
-            if not re.match(r"\s*(\||-|\d+\.)", line) or OTHER_SOURCE.search(line) or "图" in line or "](" in line:  # 贴图里的字拆不出来；带链接的是在引用别的文档
+            if not re.match(r"\s*(\||-|\d+\.)", line) or OTHER_SOURCE.search(line) or "图" in line or "](" in line or ".mhprefab" in line:  # 贴图里的字拆不出来；带链接、文件名的是在引用别处
                 continue
             wrong += [f"{path.name}:{number} {q[:50]}" for q in QUOTE.findall(line) if any(p not in corpus for p in parts(q))]
     return wrong
@@ -112,8 +112,8 @@ def outdated(ht, pc_files, saved):
     return {"review": review, "follow": [i for i in changed if not any(i in r for r in review.values())]}
 
 
-def check(boards, docs, page, skip=()):
-    """skip 是不用写进文档的原文。"""
+def check(boards, docs, page, skip=(), saved=None):
+    """skip 是不用写进文档的原文；saved 是 HT 上次确认时的 PC 条目指纹，给了就报 PC 之后的改动。"""
     files = documents(docs, page)
     if not files:
         raise ux.UxError(f"{docs} 里没有 {page} 的需求文档")
@@ -125,7 +125,10 @@ def check(boards, docs, page, skip=()):
     problems += [f"「」里不是稿子原文：{t}" for t in misquoted(boards, files)]
     result = {"files": [p.name for p in files], "items": len(found)}
     if page == "HT":
-        problems += references(found, items(documents(docs, "PC"))[0])[1]
+        pc_files = documents(docs, "PC")
+        problems += references(found, items(pc_files)[0])[1]
+        if saved and any((changed := outdated(found, pc_files, saved)).values()):
+            result["pc_changed"] = changed
     result["open_questions"] = [f"{p.name}:{n}" for p in files for n, line in
                                 enumerate(p.read_text(encoding="utf-8-sig").splitlines(), 1) if OPEN.search(line) and not line.startswith("#")]
     return {**result, "ok": not problems, "problems": problems, "counts": dict(Counter(p.split("：")[0] for p in problems))}
@@ -144,16 +147,16 @@ def load_boards(root_arg, global_arg, link, page):
     return key, personal / "figma" / key, accept.select_page(data, page)[0], same
 
 
-def read_skip(folder, page):
-    """不用写进需求的原文：`需求-<页>.json` 的 {"skip": {"原文": "原因"}}。"""
+def read_notes(folder, page):
+    """`需求-<页>.json`：skip 是不用写进需求的 {"原文": "原因"}，pc_items 由 --confirm 写。"""
     path = folder / f"需求-{page}.json"
     try:
-        skip = json.loads(path.read_text(encoding="utf-8-sig")).get("skip") or {} if path.is_file() else {}
+        notes = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
     except ValueError as error:
         raise ux.UxError(f"{path.name} 不是合法 JSON：{error}") from None
-    if not all(skip.values()):
+    if not all((notes.get("skip") or {}).values()):
         raise ux.UxError(f"{path.name} 的 skip 要写原因")
-    return skip
+    return notes
 
 
 def main(argv=None):
@@ -165,10 +168,16 @@ def main(argv=None):
     parser.add_argument("--link", required=True)
     parser.add_argument("--docs", required=True, help="需求文档目录")
     parser.add_argument("--page", default="PC", choices=("PC", "HT"))
+    parser.add_argument("--confirm", action="store_true", help="用户确认了 HT 需求：记下现在的 PC 条目，以后 PC 改了能指出要复核哪些")
     args = parser.parse_args(argv)
     try:
         _, folder, boards, same = load_boards(args.root, args.global_config, args.link, args.page)
-        result = check(boards, args.docs, args.page, [*read_skip(folder, args.page), *same])
+        notes = read_notes(folder, args.page)
+        result = check(boards, args.docs, args.page, [*(notes.get("skip") or {}), *same], notes.get("pc_items"))
+        if args.confirm and args.page == "HT" and result["ok"]:
+            notes["pc_items"] = snapshot(documents(args.docs, "PC"))
+            workspace.atomic_write(folder / "需求-HT.json", json.dumps(notes, ensure_ascii=False, indent=1).encode("utf-8"))
+            result.pop("pc_changed", None)
     except (ux.UxError, workspace.WorkspaceError, OSError) as error:
         result = {"ok": False, "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=1))

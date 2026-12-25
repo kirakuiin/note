@@ -1,0 +1,214 @@
+"""ux_need、ux_prefab：用虚构稿子和 prefab 测需求核对、拷贝、检查和生成初版；不访问网络，不调用找资源的工具。"""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import ux_need as n
+import ux_prefab as p
+import ux_style
+from test_ux_split import LINK, comp, document, heading, node, project, text  # noqa: F401
+from test_ux_style import box, color, picture, words
+
+PC_DOC = "# 商店\n\n| 编号 | 内容 | 说明 |\n| --- | --- | --- |\n| A1 | 确认 | 「点击后弹确认」 |\n| A2 | 关闭 | 「买完关闭」 |\n"
+HT_DOC = "# HT\n\n| 编号 | PC 条目 | HT |\n| --- | --- | --- |\n| HA1 | A1 确认 | 改：「长按弹确认」 |\n"
+
+
+def board(title, *notes):
+    result = comp(heading(title, "新增", "自由设计"), text("购买", 52, y=50), *(text(t, y=60 + 10 * i) for i, t in enumerate(notes)))
+    result["absoluteBoundingBox"].update(width=2000, height=1000)
+    return result
+
+
+@pytest.fixture
+def work(project):  # noqa: F811
+    """拆好的 PC、HT 两页稿子和写好的需求文档。"""
+    root, config = project
+    boards = {"PC": board("商店", "点击后弹确认", "买完关闭"), "HT": board("商店", "长按弹确认", "买完关闭")}
+    cache = config.parent / "figma-cache" / "KEY1"
+    cache.mkdir(parents=True)
+    (cache / "file.json").write_text(json.dumps({**document(PC=[boards["PC"]], HT=[boards["HT"]]), "lastModified": "2020-01-01T00:00:00Z"}), encoding="utf-8")
+    folder, docs = root / n.workspace.DIRECTORY / "figma" / "KEY1", root / "spec"
+    folder.mkdir(parents=True)
+    docs.mkdir()
+    (docs / "A_商店.md").write_text(PC_DOC, encoding="utf-8")
+    (docs / "HT_差异.md").write_text(HT_DOC, encoding="utf-8")
+    return root, config, folder, docs, boards
+
+
+def output(capsys):
+    return json.loads(capsys.readouterr().out)
+
+
+# ---------- 需求核对 ----------
+
+def test_need_reports_gaps(work, capsys):
+    root, config, _, docs, _ = work
+
+    def run(page):
+        code = n.main(["--root", str(root), "--global-config", str(config), "--link", LINK, "--docs", str(docs), "--page", page])
+        return code, "\n".join(output(capsys)["problems"])
+    assert run("PC") == (0, "") and run("HT") == (0, "")  # “买完关闭”和 PC 一字不差，HT 不用再写
+    (docs / "A_商店.md").write_text(PC_DOC.replace("「买完关闭」", "「买完就关掉」").replace("| A2 |", "| A1 |"), encoding="utf-8")
+    (docs / "HT_差异.md").write_text(HT_DOC.replace("A1 确认", "A9 确认"), encoding="utf-8")
+    code, problems = run("PC")
+    assert code == 1
+    for expected in ("没写进文档：商店：买完关闭", "不是稿子原文：A_商店.md:6 买完就关掉", "编号重复：A1"):
+        assert expected in problems
+    assert "HA1 引用的 PC 条目 A9 不存在" in run("HT")[1]
+
+
+def test_need_ignores_typography_and_other_sources():
+    assert n.squeeze("点击**【确认】**，关闭<br>") == n.squeeze("点击[确认], 关闭")
+    boards = {"1": {"screens": [], "sections": [{"title": "", "lines": ["规则："]}], "ui_texts": []}}
+    assert not n.coverage(boards, [], ())
+
+
+def test_need_lists_ht_items_to_review_after_pc_changes(work, capsys):
+    root, config, folder, docs, _ = work
+    args = ["--root", str(root), "--global-config", str(config), "--link", LINK, "--docs", str(docs), "--page", "HT"]
+    (folder / "需求-HT.json").write_text(json.dumps({"skip": {"原文": "原因"}}), encoding="utf-8")
+    assert n.main([*args, "--confirm"]) == 0 and "pc_changed" not in output(capsys)
+    assert n.main(args) == 0 and "pc_changed" not in output(capsys)
+    (docs / "A_商店.md").write_text(PC_DOC.replace("| 确认 |", "| 二次确认 |").replace("| 关闭 |", "| 关窗 |"), encoding="utf-8")
+    assert n.main(args) == 0
+    assert output(capsys)["pc_changed"] == {"review": {"HA1": ["A1"]}, "follow": ["A2"]}
+    assert json.loads((folder / "需求-HT.json").read_text(encoding="utf-8"))["skip"] == {"原文": "原因"}
+
+
+# ---------- prefab ----------
+
+def prefab(path, mode="PC", ref=None):
+    """编辑器格式的最小 prefab：窗口里一个文字，可选引用一个子面板。"""
+    builder = object.__new__(p.Builder)
+    place = {"position": {"x": 0.0, "y": 0.0, "z": 0.0}, "size": {"x": 1.0, "y": 1.0}, **p.CORNER}
+    root = {"parent": 0, "__type": "Actor", "type_name": "XWidget", "fuid": 1, "component_list": [2, 3], "child_list": []}
+    main = {"Name": "", "X": 0, "Y": 0, "Width": 300, "Height": 200, "Filename": "blue", "Title": "旧标题", "ObjList": [], "Type": "Dialog"}
+    builder.data = {"objects": [root, {"parent": 1, "type_name": "UITransform", "fuid": 2, **place},
+                                {"parent": 1, "type_name": "MVDialog", "fuid": 3, "Filename": "blue", "Title": "旧标题"}],
+                    "mhxy_data": {"Name": path.name, "ResourceMode": mode, "MainMap": main}}
+    builder.next, value = 4, {"Text": "旧文字", "Font": "华康圆体14", "Color": 0}
+    builder.add((root, main), "RichLabel", "Old", (10, 50, 40, 14), value, value)
+    if ref:
+        node_, control = builder.add((root, main), "Panel", "Child", (0, 0, 10, 10), {"UIName": ref}, {"UIName": ref})
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(json.dumps(builder.data, ensure_ascii=True, indent="\t", separators=(",", ":")).replace("\n", "\r\n").encode())
+    return path
+
+
+def test_copy_renames_nested_panels(tmp_path, capsys):
+    old = tmp_path / "2025old.nxgui"
+    main = prefab(old / "2025old_Dialog_Shop_UI.mhprefab", ref="2025old.nxgui/2025old_Panel_Item_UI.mhprefab")
+    prefab(old / "2025old_Panel_Item_UI.mhprefab")
+    before, mine = main.read_bytes(), tmp_path / "2026new.nxgui"
+    mine.mkdir()
+    args = ["copy", "--page", "PC", "--dir", str(mine), "--source", str(main)]
+    assert p.main(args) == 0 and not output(capsys)["warnings"]
+    assert {x.name for x in mine.iterdir()} == {"2026new_Dialog_Shop_UI.mhprefab", "2026new_Panel_Item_UI.mhprefab"}
+    copied = (mine / "2026new_Dialog_Shop_UI.mhprefab").read_bytes()
+    assert main.read_bytes() == before and copied == before.replace(b"2025old", b"2026new")  # 只有名字和引用变
+    assert p.main(["check", "--dir", str(mine)]) == 0
+    capsys.readouterr()
+    assert p.main(args) == 1 and "不覆盖" in output(capsys)["error"]
+    assert p.main([*args[:2], "HT", *args[3:]]) == 1 and "M 开头" in output(capsys)["error"]
+
+
+def test_check_finds_broken_structure(tmp_path, capsys):
+    pc, ht = tmp_path / "x.nxgui", tmp_path / "Mx.nxgui"
+    prefab(pc / "x_UI.mhprefab", ref="other.nxgui/y.mhprefab")
+    path = prefab(ht / "Mx_UI.mhprefab", "HT")
+    data = json.loads(path.read_bytes())
+    data["objects"][-3]["name"] = "Renamed"
+    data["objects"][-1]["fuid"] = data["objects"][-2]["fuid"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert p.main(["check", "--dir", str(pc)]) == 1
+    assert "other.nxgui/y.mhprefab 不存在" in "\n".join(output(capsys)["problems"])
+    code = tmp_path / "shop.py"
+    code.write_text("self.rblOld.set_text('')", encoding="utf-8")
+    assert p.main(["check", "--dir", str(ht), "--pc", str(pc), "--code", str(code)]) == 1
+    problems = "\n".join(output(capsys)["problems"])
+    for expected in ("Renamed 只在编辑器数据里有", "RichLabelOld 只在运行时数据里有", "编号重复"):
+        assert expected in problems
+    assert "Child" not in problems  # 代码没用到的控件不报
+
+
+def test_draft_converts_text_and_known_pictures(work, monkeypatch, capsys):
+    root, config, _, _, boards = work
+    group = box(node("FRAME", "列表", words("剩余\n3 个", "#112233", 130, 300, 60, 30, size=16)), 120, 290, 100, 60)
+    window = box(node("FRAME", "弹窗", words("新标题", "#FFFFFF", 200, 205, 60, 14), picture("blue_btn_按钮 1", 150, 260, 80, 23),
+                      picture("奇怪的图 1", 150, 330, 50, 50), group), 100, 200, 300, 200)
+    boards["PC"]["children"].append(node("INSTANCE", "DesignInstance", window))
+    (config.parent / "figma-cache/KEY1/file.json").write_text(json.dumps(document(PC=[boards["PC"]])), encoding="utf-8")
+    monkeypatch.setattr(ux_style.Pictures, "suggest", lambda self, names: "common/blue_btn_按钮.tcp" if "blue_btn_按钮 1" in names else "")
+    template, mine = prefab(root / "t.nxgui" / "t_UI.mhprefab"), root / "new.nxgui"
+    mine.mkdir()
+    args = ["draft", "--root", str(root), "--global-config", str(config), "--link", LINK, "--page", "PC", "--frame", window["id"],
+            "--template", str(template), "--dir", str(mine), "--name", "new_UI", "--panel", f"{group['id']}=List"]
+    assert p.main(args) == 0
+    result = output(capsys)
+    assert (result["texts"], result["images"], list(result["images_not_made"])) == (1, 1, ["奇怪的图"])
+    main = json.loads((mine / "new_UI.mhprefab").read_bytes())["mhxy_data"]["MainMap"]
+    label = main["PanelListMap"]["RichLabelLabel1Map"]
+    assert main["Title"] == "新标题" and main["ImageImage1Map"]["Filename"] == "common/blue_btn_按钮.tcp"
+    assert (label["Text"], label["Font"], label["Color"], label["X"], label["Y"]) == ("剩余#r3 个", "华康圆体16", 0x112233, 10, 10)
+    assert p.main(["check", "--dir", str(mine)]) == 0
+    capsys.readouterr()
+    assert p.main(args) == 1 and "不覆盖" in output(capsys)["error"]
+
+
+def test_find_keeps_results_and_choose_prefers_sure_ones(tmp_path, monkeypatch):
+    calls = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, command, **_):
+            calls.append(command)
+            rows = [[command[-1], [["R:\\x\\wzife_ht\\a\\图.tcp", False, None]]]]
+            self.stdout = [json.dumps(r) for r in rows]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class Picture:
+        def save(self, path):
+            Path(path).write_bytes(b"x")
+    (tmp_path / "runtime").mkdir()
+    (tmp_path / "runtime" / "python.exe").write_bytes(b"")
+    monkeypatch.setattr(p, "FINDER", tmp_path)
+    monkeypatch.setattr(p.subprocess, "Popen", Process)
+    for _ in range(2):
+        assert p.find({"h1": Picture()}, "HT", tmp_path, []) == {"h1": [["a/图.tcp", False, None]]}
+    assert len(calls) == 1  # 第二次用记录，不再查
+    pictures = type("P", (), {"tcp": lambda self, name: [] if "没有" in name else [1]})()
+    found = [["linshi/a.tcp", True, None], ["没有.tcp", True, None], ["x/a.tcp", False, None], ["x/b.tcp", True, None], ["newuniversal2020/c.tcp", True, None]]
+    assert p.choose(found, pictures)[0] == "newuniversal2020/c.tcp" and p.choose(found[:3], pictures)[0] == "x/a.tcp"
+    assert p.choose(found[:2], pictures) is None
+
+
+def test_slices_of_one_picture_are_merged():
+    def item(x, y, w, h, look="a"):
+        return {"rect": (x, y, w, h), "look": look}
+    nine = [item(x, y, w, h) for y, h in ((0, 5), (5, 50), (55, 5)) for x, w in ((0, 5), (5, 90), (95, 5))]
+    icons = [item(x, 80, 20, 20) for x in (0, 30, 60)]  # 分开摆的同一张图不合并
+    three = [item(x, 120, w, 10, "b") for x, w in ((0, 5), (5, 90), (95, 5))]
+    merged = p.merge_slices([*nine, {"rect": (0, 0, 1, 1)}, *icons, *three])
+    assert [m["rect"] for m in merged] == [(0, 0, 100, 60), (0, 0, 1, 1), *(i["rect"] for i in icons), (0, 120, 100, 10)]
+
+
+def test_nine_grid_from_project_table(tmp_path):
+    folder = tmp_path / "share" / "ui_data"
+    folder.mkdir(parents=True)
+    (folder / "infovstylegrid_share.py").write_text(
+        'GridTableDic = {\n"normal": {\n"a/底": (1,2,3,4,0),\n#"a/旧": (9,9,9,9,0),\n"a/B": ( 5, 6, 0, 0, 1 ),\n}}\nHTGridTableDic = {"normal": {\n"a/底": (7,8,9,10,0),\n}}',
+        encoding="utf-8")
+    assert p.grids(tmp_path, "PC") == {"a/底": [1, 2, 3, 4], "a/b": [5, 6, 0, 0]}
+    assert p.grids(tmp_path, "HT")["a/底"] == [7, 8, 9, 10] and p.grids(tmp_path / "x", "PC") == {}
+    assert p.stretch((10, 10), (50, 10), [1, 2, 3, 4]) == (1, {"left": 1, "right": 2, "top": 3, "bottom": 4})
+    assert p.stretch((10, 10), (10, 10), [1, 2, 3, 4]) == (0, None) and p.stretch((10, 10), (50, 50), None) == (3, None)
