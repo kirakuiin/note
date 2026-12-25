@@ -212,3 +212,56 @@ def test_nine_grid_from_project_table(tmp_path):
     assert p.grids(tmp_path, "HT")["a/底"] == [7, 8, 9, 10] and p.grids(tmp_path / "x", "PC") == {}
     assert p.stretch((10, 10), (50, 10), [1, 2, 3, 4]) == (1, {"left": 1, "right": 2, "top": 3, "bottom": 4})
     assert p.stretch((10, 10), (10, 10), [1, 2, 3, 4]) == (0, None) and p.stretch((10, 10), (50, 50), None) == (3, None)
+
+
+def test_check_accepts_mobile_scroll_panel(tmp_path, capsys):
+    def scroll(path, kind):
+        text = path.read_text(encoding="utf-8").replace("RichLabelOld", kind + "Old")
+        data = json.loads(text)
+        data["mhxy_data"]["MainMap"][kind + "OldMap"]["Type"] = kind
+        for item in data["objects"]:
+            if item.get("type_name") == "MVRichLabel":
+                item["type_name"] = "M" + kind
+        path.write_text(json.dumps(data), encoding="utf-8")
+    pc, ht = tmp_path / "x.nxgui", tmp_path / "Mx.nxgui"
+    scroll(prefab(pc / "x_UI.mhprefab"), "ScrollPanel")
+    scroll(prefab(ht / "Mx_UI.mhprefab", "HT"), "ScrollPanelMobile")
+    p.main(["check", "--dir", str(ht), "--pc", str(pc)])
+    assert not [x for x in output(capsys)["problems"] if "缺少 PC 有的控件" in x]
+
+
+def test_pictures_updates_only_the_given_folder(tmp_path, monkeypatch, capsys):
+    (tmp_path / "ht").mkdir()
+    calls = []
+
+    def run(command, **_):
+        calls.append(command)
+        if command[1] == "update":
+            (tmp_path / "ht" / "图").mkdir()
+            (tmp_path / "ht" / "图" / "a.png").write_bytes(b"x")
+        return type("R", (), {"returncode": 0, "stdout": b"https://svn.example/pencil_res/ht\n", "stderr": b""})()
+    monkeypatch.setattr(p.subprocess, "run", run)
+    folder, _ = p.art("https://svn.example/pencil_res/ht/%E5%9B%BE/", tmp_path)
+    assert calls[-1][-1] == str(folder) == str(tmp_path / "ht" / "图")
+    for wrong in ("https://other.example/pencil_res/ht/图", "https://svn.example/pencil_res/../x", "https://svn.example/x"):
+        count = sum(c[1] == "update" for c in calls)
+        with pytest.raises(p.ux.UxError):
+            p.art(wrong, tmp_path)
+        assert sum(c[1] == "update" for c in calls) == count
+
+
+def test_pictures_exports_what_the_project_lacks(work, monkeypatch, capsys):
+    image = pytest.importorskip("PIL.Image")
+    root, config, _, _, boards = work
+    window = box(node("FRAME", "弹窗", picture("blue_btn_按钮 1", 150, 260, 80, 23), picture("奇怪的图 1", 150, 330, 50, 50)), 100, 200, 300, 200)
+    boards["PC"]["children"].append(node("INSTANCE", "DesignInstance", window))
+    (config.parent / "figma-cache/KEY1/file.json").write_text(json.dumps(document(PC=[boards["PC"]])), encoding="utf-8")
+    monkeypatch.setattr(ux_style.Pictures, "suggest", lambda self, names: "common/blue_btn_按钮.tcp" if "blue_btn_按钮 1" in names else "")
+    monkeypatch.setattr(ux_style.Pictures, "download", lambda self, items: setattr(self, "core", type("C", (), {"close": lambda s: None})()))
+    monkeypatch.setattr(ux_style.Pictures, "original", lambda self, item: image.new("RGBA", (50, 50), "red" if "奇怪" in item["name"] else "blue"))
+    monkeypatch.setattr(p, "find", lambda *_: {})
+    args = ["pictures", "--root", str(root), "--global-config", str(config), "--link", LINK, "--page", "PC", "--frame", window["id"]]
+    assert p.main(args) == 0
+    known, odd = output(capsys)["pictures"]
+    assert known["resource"] == "common/blue_btn_按钮.tcp" and "file" not in known
+    assert not odd["resource"] and image.open(odd["file"]).size == (50, 50)

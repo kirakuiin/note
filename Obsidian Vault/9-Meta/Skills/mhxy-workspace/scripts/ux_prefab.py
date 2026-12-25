@@ -4,6 +4,7 @@
   copy   把来源 prefab 和它引用的子面板拷到自己的工程，统一改名，引用改指自己的工程；不覆盖已有文件。
   draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转；图片先按名字、再按图找资源，
          九宫格查工程的表；找不到的列出名字和位置。按图找的结果拼成一张核对图。第一次查要几分钟，放后台跑。
+  pictures  取图：--art 按美术给的 SVN 地址只更新那一个目录；--frame 列出稿子窗口用到的图对应哪个资源，工程里没有的导出稿子原图。
   check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --pc 时再查互通端缺了哪些控件。
 
 prefab 正在编辑器里打开时不能从外面写，先切到别的文件。退出码：0 成功；1 失败或检查有问题。
@@ -18,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -179,9 +181,11 @@ def check(folder, only=(), pc=None, code=()):
             stem = re.sub("^M", "", path.stem)
             other = Path(pc) / f"{stem}.mhprefab"
             if other.is_file():
-                mine = {(c.get("Type"), c.get("Name")) for _, _, _, c in nodes}
+                def same(kind):  # 互通端的滚动列表是手机版类型，代码写法一样
+                    return "ScrollPanel" if kind == "ScrollPanelMobile" else kind
+                mine = {(same(c.get("Type")), c.get("Name")) for _, _, _, c in nodes}
                 for kind, name in dict.fromkeys((c.get("Type"), c.get("Name")) for w, _, _, c in tree(load(other)[0])[0] if w):
-                    if (kind, name) not in mine and (not code or re.search(rf"\b[a-z]+{re.escape(str(name))}\b", sources)):
+                    if kind != "VScrollSingle" and (same(kind), name) not in mine and (not code or re.search(rf"\b[a-z]+{re.escape(str(name))}\b", sources)):
                         wrong.append(f"缺少 PC 有的控件 {name}（{kind}）")
             else:
                 wrong.append(f"PC 没有对应的 {stem}")
@@ -281,6 +285,7 @@ def stretch(size, box, grid):
 
 
 FINDER = Path(os.environ.get("MHXY_TCP_SIMILARITY", r"P:\pencil_res\client_tool\tcp_similarity"))  # 组内共用的按图找资源库，只查询
+ART = os.environ.get("MHXY_PENCIL_RES", r"P:\pencil_res")  # 美术资源的 SVN 工作副本
 QUERY = """
 import json, sys
 sys.path.insert(0, sys.argv[1])
@@ -452,6 +457,77 @@ def draft(args):
             "images_not_made": {name: spots[:3] + ([f"共 {len(spots)} 处"] if len(spots) > 3 else []) for name, spots in missing.items()}, "warnings": warnings}
 
 
+def art(address, base=ART):
+    """美术给的 SVN 地址对应的本机目录；只更新这一个目录，返回 (目录, svn 的输出)。"""
+    head, found, tail = unquote(address.strip().rstrip("/")).replace("\\", "/").partition("/pencil_res/")
+    if not found or not tail or ".." in tail.split("/"):
+        raise ux.UxError(f"地址里没有 pencil_res/ 下的目录：{address}")
+    folder = Path(base) / tail
+    above = next((p for p in folder.parents if p.is_dir()), None)
+    if above is None or not (folder.is_dir() or above == folder.parent):
+        raise ux.UxError(f"本机没有上层目录：{folder.parent}")
+    where = subprocess.run(["svn", "info", "--show-item", "url", "--non-interactive", str(above)], capture_output=True)
+    url = unquote(where.stdout.decode("utf-8", "replace").strip())
+    if where.returncode or head and f"{url}/{folder.relative_to(above).as_posix()}" != f"{head}/pencil_res/{tail}":
+        raise ux.UxError(f"{above} 不是这个地址的工作副本，没有更新")
+    done = subprocess.run(["svn", "update", "--non-interactive", str(folder)], capture_output=True)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    if done.returncode or not folder.exists():
+        raise ux.UxError(f"更新失败：{text.strip()[-300:]}")
+    return folder, text
+
+
+def fetch(args):
+    """取图：先用美术上传的和工程里已有的，都没有才从稿子里导出原图。"""
+    result = {}
+    if args.art:
+        folder, _ = art(args.art)
+        result["art"] = {"dir": str(folder), "pictures": sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.png"))}
+    if not args.frame:
+        return result
+    if not args.link or not args.page:
+        raise ux.UxError("按稿子取图要同时给 --link、--page、--frame")
+    key, _ = ux.parse_link(args.link)
+    root, personal, global_config = workspace.paths(args.root, args.global_config)
+    workspace.require_initialized(root)
+    cache, warnings = global_config.parent / "figma-cache", []
+    if not (cache / key / "file.json").is_file():
+        raise ux.UxError("还没拆稿，先运行 ux_split.py")
+    data = ux.load_file(key, cache, {})[0]
+    nodes = accept.select_page(data, args.page)[1]
+    window = next((n for b in nodes.values() for n in ux.visible(b) if n["id"] == args.frame), None)
+    if window is None:
+        raise ux.UxError(f"{args.page} 页没有节点 {args.frame}")
+    pictures = style.Pictures(key, cache / key, args.page, root, workspace.load_config(args.root, args.global_config), warnings)
+    try:
+        items = [i for i in style.draft_items(window, (data.get("components") or {}, data.get("componentSets") or {})) if i["kind"] == "image"]
+        pictures.download(items)
+        rows, looks = {}, {}
+        for item in items:
+            image = pictures.original(item["node"]) if pictures.core else None
+            look = hashlib.md5(repr(image.size).encode() + image.tobytes()).hexdigest() if image and min(image.size) > 3 else None
+            row = rows.setdefault(look or style.plain_name(item), {"name": style.plain_name(item), "resource": pictures.suggest(item["names"]), "rects": []})
+            row["rects"].append([round(v) for v in item["rect"]])
+            if look:
+                looks[look] = image
+        known = find({h: i for h, i in looks.items() if not rows[h]["resource"]}, args.page, cache / key, warnings)
+        out = root / workspace.DIRECTORY / "figma" / key / f"图-{args.page}" / "原图"
+        for ident, row in rows.items():
+            row["count"], row["rects"] = len(row["rects"]), row["rects"][:3]
+            if row["resource"]:
+                continue
+            if hit := choose(known.get(ident, []), pictures):
+                row["resource"], row["sure"] = hit[0], hit[1]
+            if ident in looks and not (hit and hit[1]):
+                out.mkdir(parents=True, exist_ok=True)
+                path = out / "{}_{}.png".format(re.sub(r"[^\w-]+", "_", row["name"]), ident[:6])
+                looks[ident].save(path)
+                row["file"] = str(path)
+    finally:
+        pictures.close()
+    return {**result, "pictures": list(rows.values()), "warnings": warnings}
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -477,6 +553,13 @@ def main(argv=None):
     three.add_argument("--only", nargs="*", default=[])
     three.add_argument("--pc", help="PC 工程目录：查互通端缺了哪些控件")
     three.add_argument("--code", nargs="*", default=[], help="界面代码文件：只报代码用到的控件")
+    four = sub.add_parser("pictures", help="取图：更新美术上传的目录，列出稿子窗口用到的图对应哪个资源，没有的导出原图")
+    four.add_argument("--art", help="美术给的 SVN 地址（含 pencil_res/），只更新这个目录")
+    four.add_argument("--root", default=".")
+    four.add_argument("--global-config", default=str(Path.home() / workspace.DIRECTORY / "config.json"))
+    four.add_argument("--link")
+    four.add_argument("--page", choices=("PC", "HT"))
+    four.add_argument("--frame", help="稿子里窗口的节点 id")
     args = parser.parse_args(argv)
     try:
         if args.action == "copy":
@@ -484,6 +567,8 @@ def main(argv=None):
             result = {"ok": True, **copy(args.source, args.dir, renames, args.page)}
         elif args.action == "draft":
             result = {"ok": True, **draft(args)}
+        elif args.action == "pictures":
+            result = {"ok": True, **fetch(args)}
         else:
             result = check(args.dir, args.only, args.pc, args.code)
     except (ux.UxError, workspace.WorkspaceError, OSError) as error:
