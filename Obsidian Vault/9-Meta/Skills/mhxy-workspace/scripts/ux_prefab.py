@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""由交互稿做 prefab 时能用脚本完成的部分：拷贝来源界面并改名、由稿子生成初版、结构检查。流程见 references/ux-prefab.md。
+
+  copy   把来源 prefab 和它引用的子面板拷到自己的工程，统一改名，引用改指自己的工程；不覆盖已有文件。
+  draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转，图片只建能认出资源的，其余列出名字和位置。
+  check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --pc 时再查互通端缺了哪些控件。
+
+prefab 正在编辑器里打开时不能从外面写，先切到别的文件。退出码：0 成功；1 失败或检查有问题。
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_accept as accept  # noqa: E402
+import ux_split as ux  # noqa: E402
+import ux_style as style  # noqa: E402
+import workspace  # noqa: E402
+
+
+
+# ---------- 读写 ----------
+
+def load(path):
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+        data = json.loads(text)
+        data["objects"], data["mhxy_data"]["MainMap"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ux.UxError(f"{path} 不是能识别的 mhprefab") from None
+    return data, text
+
+
+def dump(data, like):
+    """按编辑器的写法输出，没改的地方逐字节不变。"""
+    crlf = "\r\n" in like
+    options = {"indent": "\t", "separators": (",", ":")} if crlf else {"indent": 2, "separators": (",", ": ")}
+    text = json.dumps(data, ensure_ascii="\\u" in like, **options) + ("\n" if like.endswith("\n") else "")
+    return (text.replace("\n", "\r\n") if crlf else text).encode("utf-8")
+
+
+def writable_format(data, text):
+    return dump(data, text) == text.lstrip("\ufeff").encode("utf-8")
+
+
+def tree(data):
+    """两层数据按层级、名字和类型对应，返回 [(路径, 编辑器节点, 编辑器组件列表, 运行时控件)] 和对不上的地方。"""
+    objects = {o["fuid"]: o for o in data["objects"]}
+    found, problems = [], []
+
+    def parts(actor, field):
+        return [objects[i] for i in actor.get(field, []) if i in objects]
+
+    def visit(actor, control, where):
+        components = parts(actor, "component_list")
+        found.append((where, actor, components, control))
+        left = [(k, control[k + "Map"]) for k in control.get("ObjList") or [] if isinstance(control.get(k + "Map"), dict)]
+        for child in parts(actor, "child_list"):
+            kinds = {re.sub("^MV?", "", c["type_name"]) for c in parts(child, "component_list")}
+            same = [p for p in left if p[1].get("Name") == child.get("name")]
+            if len(same) > 1:
+                same = [p for p in same if p[1].get("Type") in kinds or "MV" + str(p[1].get("Type")) in kinds] or same
+            if not same:
+                problems.append(f"{where}/{child.get('name')} 只在编辑器数据里有")
+                continue
+            left.remove(same[0])
+            visit(child, same[0][1], f"{where}/{same[0][0]}")
+        problems.extend(f"{where}/{key} 只在运行时数据里有" for key, _ in left)
+    roots = [o for o in data["objects"] if o.get("__type") == "Actor" and o.get("parent") == 0]
+    if len(roots) != 1:
+        return [], [f"根节点有 {len(roots)} 个"]
+    visit(roots[0], data["mhxy_data"]["MainMap"], "")
+    return found, problems
+
+
+def references(data):
+    """引用的子面板：[(所在的字典, 路径)]，两层数据各算一次。"""
+    found = [(o, o["UIName"]) for o in data["objects"] if o.get("UIName")]
+
+    def visit(control):
+        if control.get("UIName"):
+            found.append((control, control["UIName"]))
+        for value in control.values():
+            if isinstance(value, dict):
+                visit(value)
+    visit(data["mhxy_data"]["MainMap"])
+    return found
+
+
+# ---------- copy ----------
+
+def project_name(folder):
+    return re.sub(r"\.(nxgui|ui)$", "", folder.name)
+
+
+def new_name(source, target, renames):
+    stem = source.stem
+    if stem in renames:
+        return renames[stem]
+    old = project_name(source.parent)
+    rest = stem[len(old):] if stem.startswith(old) else "_" + stem.split("_", 1)[-1]
+    return project_name(target) + rest
+
+
+def copy(sources, target, renames, page):
+    target = Path(target)
+    if not target.is_dir():
+        raise ux.UxError(f"目标工程目录不存在：{target}；放哪里先问用户")
+    if page == "HT" and not project_name(target).startswith("M"):
+        raise ux.UxError(f"互通端的工程名要以 M 开头：{target.name}")
+    queue, plan, warnings = [Path(s) for s in sources], {}, []
+    while queue:
+        path = queue.pop(0)
+        if path in plan:
+            continue
+        data, text = load(path)
+        plan[path] = (data, text, new_name(path, target, renames))
+        for name in dict.fromkeys(n for _, n in references(data)):
+            child = next((p for p in (path.parent.parent / name, path.parent / Path(name).name) if p.is_file()), None)
+            if child is None:
+                warnings.append(f"{path.name} 引用的 {name} 找不到，仍指向原处")
+            else:
+                queue.append(child)
+    names = {p.name: n for p, (_, _, n) in plan.items()}
+    double = [n for n, count in Counter(names.values()).items() if count > 1]
+    taken = [n for n in names.values() if (target / f"{n}.mhprefab").exists()]
+    if double or taken:
+        raise ux.UxError(f"改名后重名：{'、'.join(double)}" if double else f"目标已有同名文件，不覆盖：{'、'.join(taken)}")
+    for path, (data, text, name) in plan.items():
+        if not writable_format(data, text):
+            warnings.append(f"{path.name} 的格式和编辑器写的不同，拷贝后在编辑器里存一次")
+        mode = data["mhxy_data"].get("ResourceMode")
+        if mode and mode != page:
+            warnings.append(f"{path.name} 是 {mode} 的界面，要做的是 {page}")
+        data["mhxy_data"]["Name"] = f"{name}.mhprefab"
+        for holder, value in references(data):
+            if Path(value).name in names:
+                holder["UIName"] = f"{target.name}/{names[Path(value).name]}.mhprefab"
+    for data, text, name in plan.values():
+        (target / f"{name}.mhprefab").write_bytes(dump(data, text))
+    return {"copied": {str(p): f"{n}.mhprefab" for p, (_, _, n) in plan.items()}, "warnings": warnings}
+
+
+# ---------- check ----------
+
+def check(folder, only=(), pc=None, code=()):
+    folder, problems = Path(folder), []
+    files = sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only)
+    if not files:
+        raise ux.UxError(f"{folder} 里没有要查的 prefab")
+    sources = "\n".join(Path(c).read_text(encoding="utf-8", errors="replace") for c in code)
+    for path in files:
+        data, _ = load(path)
+        nodes, wrong = tree(data)
+        count = Counter(o["fuid"] for o in data["objects"])
+        wrong += [f"编号重复：{i}" for i, n in count.items() if n > 1]
+        wrong += [f"{o.get('name', o['fuid'])} 的子节点或组件 {i} 不存在" for o in data["objects"]
+                  for i in [*o.get("child_list", []), *o.get("component_list", [])] if i not in count]
+        if data["mhxy_data"].get("Name") != path.name:
+            wrong.append(f"内部名字是 {data['mhxy_data'].get('Name')}，和文件名不同")
+        for name in dict.fromkeys(n for _, n in references(data)):
+            if not (folder.parent / name).is_file():
+                wrong.append(f"引用的 {name} 不存在")
+            elif Path(name).parent.name != folder.name:
+                wrong.append(f"引用了别的工程：{name}")
+        for where, _, components, control in nodes:
+            box = next((c for c in components if c["type_name"] == "UITransform"), {})
+            if "position" in box and max(abs(box["position"]["x"] - (control.get("X") or 0)), abs(-box["position"]["y"] - (control.get("Y") or 0))) > 1:
+                wrong.append(f"{where or '根节点'} 两层数据的位置不同")
+        if pc:
+            stem = re.sub("^M", "", path.stem)
+            other = Path(pc) / f"{stem}.mhprefab"
+            if other.is_file():
+                mine = {(c.get("Type"), c.get("Name")) for _, _, _, c in nodes}
+                for kind, name in dict.fromkeys((c.get("Type"), c.get("Name")) for w, _, _, c in tree(load(other)[0])[0] if w):
+                    if (kind, name) not in mine and (not code or re.search(rf"\b[a-z]+{re.escape(str(name))}\b", sources)):
+                        wrong.append(f"缺少 PC 有的控件 {name}（{kind}）")
+            else:
+                wrong.append(f"PC 没有对应的 {stem}")
+        problems += [f"{path.name}：{w}" for w in wrong]
+    return {"ok": not problems, "files": len(files), "problems": problems}
+
+
+# ---------- draft ----------
+
+CORNER = {"pivot": {"x": 0.0, "y": 1.0}, "anchor_min": {"x": 0.0, "y": 1.0}, "anchor_max": {"x": 0.0, "y": 1.0}}
+MODULES = {"Panel": "panel", "Image": "vimage", "RichLabel": "vrichlabel"}
+FIELDS = {  # 类型: (编辑器组件的默认字段, 运行时控件的默认字段)
+    "Panel": ({"Style": 2}, {"Style": 2, "StaticStyle": True}),
+    "Image": ({"Color": 0xFFFFFF}, {"Color": 0xFFFFFF, "MaskFilepath": ""}),
+    "RichLabel": ({"EdgeColor": 0, "EdgeLen": 0, "TextStyle": 2, "StaticStyle": True, "Space": 4, "FontSpace": 0, "Align": 0,
+                   "AutoCreateFont": True, "AutoResetHeight": False},) * 2}
+TITLE_BAR = 45  # 窗口皮肤自己画的顶条高度
+
+
+class Builder:
+    """按编辑器的两层数据格式从空窗口往里加控件；先加的在下层。"""
+
+    def __init__(self, template, name, size):
+        source, self.text = load(template)
+        root = next(o for o in source["objects"] if o.get("__type") == "Actor" and o.get("parent") == 0)
+        kept = [o for o in source["objects"] if o["fuid"] in root["component_list"] and o["type_name"] in ("UITransform", "MVDialog", "MVPanel")]
+        main = {k: v for k, v in source["mhxy_data"]["MainMap"].items() if k not in ("ObjList", "Status3") and not isinstance(v, dict)}
+        main.update(Width=size[0], Height=size[1], SizeDelta=[float(size[0]), float(size[1])], ObjList=[])
+        next(o for o in kept if o["type_name"] == "UITransform")["size"] = {"x": float(size[0]), "y": float(size[1])}
+        root.update(component_list=[o["fuid"] for o in kept], child_list=[])
+        source["objects"] = [root, *kept]
+        source["mhxy_data"].update(Name=f"{name}.mhprefab", MainMap=main)
+        self.data, self.next, self.root, self.kept = source, max(o["fuid"] for o in source["objects"]) + 1, (root, main), kept
+
+    def add(self, parent, kind, name, box, editor, runtime):
+        actor, control = parent
+        first, self.next = self.next, self.next + 3
+        x, y, width, height = map(round, box)
+        node = {"parent": actor["fuid"], "__type": "Actor", "type_name": "XActor", "module_name": "neox.xwidgets", "fuid": first,
+                "name": name, "active": True, "__editor": {}, "component_list": [first + 1, first + 2], "child_list": []}
+        common = {"parent": first, "__type": "Component"}
+        defaults = FIELDS[kind]
+        self.data["objects"] += [node, {**common, "type_name": "UITransform", "module_name": "neox.nxgui", "fuid": first + 1,
+                                 "position": {"x": float(x), "y": float(-y), "z": 0.0}, "size": {"x": float(width), "y": float(height)}, **CORNER},
+                                 {**common, "type_name": f"MV{kind}", "module_name": f"nxgui_editor.mhui.{MODULES[kind]}", "fuid": first + 2,
+                                  **defaults[0], **editor}]
+        made = {"Name": name, "Hided": 0, "X": x, "Y": y, "Width": width, "Height": height, "AnchoredPosition": [float(x), float(-y)],
+                "SizeDelta": [float(width), float(height)], "AnchoredPositionOffset": [0.0, 0.0], "LocalScale": [1.0, 1.0],
+                "LocalRotation": [0.0, 0.0, 0.0], "AnchorMin": [0.0, 1.0], "AnchorMax": [0.0, 1.0], "OffsetMin": [0.0, 0.0],
+                "OffsetMax": [0.0, 0.0], "Pivot": [0.0, 1.0], "Alpha": 255, **defaults[1], **runtime, "Type": kind}
+        if kind == "Panel":
+            made["ObjList"] = []
+        actor["child_list"].append(first)
+        control["ObjList"].insert(0, kind + name)  # 运行时数据里先列上层的
+        control[kind + name + "Map"] = made
+        return node, made
+
+
+def grids(folder):
+    """同目录的 prefab 里每张图怎么拉伸：{图片: (Flag, GridOffset)}，取用得最多的。"""
+    seen = {}
+    for path in Path(folder).glob("*.mhprefab"):
+        try:
+            objects = load(path)[0]["objects"]
+        except ux.UxError:
+            continue
+        for o in objects:
+            if o.get("type_name") == "MVImage" and o.get("Filename") and "Flag" in o:
+                seen.setdefault(Path(o["Filename"]).name, Counter())[o["Flag"], json.dumps(o.get("GridOffset"))] += 1
+    return {name: (c.most_common(1)[0][0][0], json.loads(c.most_common(1)[0][0][1])) for name, c in seen.items()}
+
+
+def panels_of(window, chosen):
+    """--panel 指定的稿子节点：{节点 id: (名字, 位置, 里面的全部节点 id)}，外层在前。"""
+    origin, found = style.rect(window)[:2], {}
+    for node in ux.visible(window):
+        if node["id"] in chosen:
+            found[node["id"]] = (chosen[node["id"]], style.rect(node, origin), {n["id"] for n in ux.visible(node)})
+    if missing := set(chosen) - set(found):
+        raise ux.UxError(f"窗口里没有这些节点：{'、'.join(sorted(missing))}")
+    return found
+
+
+def draft(args):
+    """由稿子的一个窗口生成初版：文字全部生成，图片只建能认出资源的，认不出的列出名字和位置。"""
+    key, _ = ux.parse_link(args.link)
+    root, personal, global_config = workspace.paths(args.root, args.global_config)
+    workspace.require_initialized(root)
+    cache = global_config.parent / "figma-cache"
+    if not (cache / key / "file.json").is_file():
+        raise ux.UxError("还没拆稿，先运行 ux_split.py")
+    data = ux.load_file(key, cache, {})[0]
+    nodes = accept.select_page(data, args.page)[1]
+    window = next((n for board in nodes.values() for n in ux.visible(board) if n["id"] == args.frame), None)
+    if window is None:
+        raise ux.UxError(f"{args.page} 页没有节点 {args.frame}")
+    target, template = Path(args.dir) / f"{args.name}.mhprefab", Path(args.template)
+    if target.exists():
+        raise ux.UxError(f"已有同名文件，不覆盖：{target.name}")
+    if not target.parent.is_dir():
+        raise ux.UxError(f"目标工程目录不存在：{target.parent}；放哪里先问用户")
+    size = [round(v) for v in style.rect(window)[2:]]
+    builder, warnings, stretch = Builder(template, args.name, size), [], grids(template.parent)
+    if builder.data["mhxy_data"].get("ResourceMode") != args.page:
+        raise ux.UxError(f"模板是 {builder.data['mhxy_data'].get('ResourceMode')} 的界面，要做的是 {args.page}")
+    font = next((re.sub(r"\d+$", "", json.loads(f'"{f}"')) for f in re.findall(r'"Font"\s*:\s*"([^"]+)"', builder.text)), None)
+    if font is None:
+        raise ux.UxError("模板里没有文字控件，换一个有文字的，字体照它的用")
+    dialog = next((o for o in builder.kept if o["type_name"] == "MVDialog"), None)
+    skin = bool(dialog and dialog.get("Filename"))
+    panels, made = panels_of(window, dict(p.split("=", 1) for p in args.panel)), {}
+
+    def inside(ident, skip=None):
+        """最靠里的面板；返回 (父控件, 父控件的位置)。"""
+        holder = [k for k, (_, _, ids) in panels.items() if ident in ids and k != skip and k in made]
+        return (made[holder[-1]], panels[holder[-1]][1]) if holder else (builder.root, (0, 0))
+    for ident, (name, box, _) in panels.items():
+        parent, base = inside(ident, ident)
+        made[ident] = builder.add(parent, "Panel", name, (box[0] - base[0], box[1] - base[1], *box[2:]), {}, {})
+    components = (data.get("components") or {}, data.get("componentSets") or {})
+    pictures = style.Pictures(key, cache / key, args.page, root, workspace.load_config(args.root, args.global_config), warnings)
+    todo, missing, texts, images, skipped, titled = [], {}, 0, 0, [], False
+    try:
+        for item in style.draft_items(window, components):
+            x, y, width, height = item["rect"]
+            if skin and item["kind"] == "image" and (style.overlap(item["rect"], (0, 0, *size)) > 0.8 or y < TITLE_BAR and height <= 40):
+                skipped.append(style.plain_name(item))
+                continue
+            if skin and item["kind"] == "text" and y + height < TITLE_BAR and not titled:
+                titled = True
+                dialog["Title"] = builder.root[1]["Title"] = item["text"]
+                continue
+            parent, base = inside(item["id"])
+            box = (x - base[0], y - base[1], width, height)
+            if item["kind"] == "text":
+                texts += 1
+                value = {"Text": item["text"].replace("\n", "#r"), "Font": f"{font}{round(item['size'] or 14)}",
+                         "Color": int((item["colors"] or ["#000000"])[0][1:], 16)}
+                builder.add(parent, "RichLabel", f"Label{texts}", box, value, {**value, "BoundHeight": round(height)})
+                if len(item["colors"]) > 1:
+                    todo.append(f"Label{texts}：“{ux.flat(item['text'])[:20]}”有几种颜色 {'、'.join(item['colors'])}，用 #c 颜色码补")
+                continue
+            file = pictures.suggest(item["names"])
+            if not file:
+                missing.setdefault(re.sub(r"[_\s\d]+$", "", style.plain_name(item)), []).append("%d,%d %d×%d" % (x, y, width, height))
+                continue
+            images += 1
+            name = f"Image{images}"
+            flag, offset = stretch.get(Path(file).name, (0, None))
+            extra = {"Flag": flag}
+            builder.add(parent, "Image", name, box, {"Filename": f"wzife/{file}", **extra, **({"GridOffset": offset} if offset else {})},
+                        {"Filename": file, **extra})
+            where = "%s（%d,%d %d×%d）" % (name, x, y, width, height)
+            if Path(file).name not in stretch and (frames := pictures.tcp(file)) and max(abs(frames[0].width - width), abs(frames[0].height - height)) > style.MOVE:
+                todo.append(f"{where}：原图 {frames[0].width}×{frames[0].height}，要设九宫格")
+    finally:
+        pictures.close()
+    target.write_bytes(dump(builder.data, builder.text))
+    return {"file": str(target), "texts": texts, "images": images, "skin_drawn": skipped, "todo": todo,
+            "images_not_made": {name: spots[:3] + ([f"共 {len(spots)} 处"] if len(spots) > 3 else []) for name, spots in missing.items()}, "warnings": warnings}
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="拷贝、生成和检查 prefab")
+    sub = parser.add_subparsers(dest="action", required=True)
+    one = sub.add_parser("copy", help="拷贝来源界面并改名")
+    one.add_argument("--source", nargs="+", required=True, help="来源 prefab 的绝对路径；子面板会自动带上")
+    one.add_argument("--dir", required=True, help="自己的工程目录")
+    one.add_argument("--rename", nargs="*", default=[], metavar="旧名=新名", help="不按默认规则改名的，都不带扩展名")
+    one.add_argument("--page", choices=("PC", "HT"), required=True)
+    two = sub.add_parser("draft", help="由稿子生成新界面的初版")
+    two.add_argument("--root", default=".")
+    two.add_argument("--global-config", default=str(Path.home() / workspace.DIRECTORY / "config.json"))
+    two.add_argument("--link", required=True)
+    two.add_argument("--page", choices=("PC", "HT"), required=True)
+    two.add_argument("--frame", required=True, help="稿子里窗口的节点 id")
+    two.add_argument("--template", required=True, help="同一端、同样皮肤的现有窗口：沿用它的皮肤和字体，不带控件")
+    two.add_argument("--dir", required=True, help="自己的工程目录")
+    two.add_argument("--name", required=True, help="新文件名，不带扩展名")
+    two.add_argument("--panel", nargs="*", default=[], metavar="节点id=名字", help="稿子里的这些分组做成面板，编辑器以后换不了父节点，要先分好")
+    three = sub.add_parser("check", help="检查结构")
+    three.add_argument("--dir", required=True)
+    three.add_argument("--only", nargs="*", default=[])
+    three.add_argument("--pc", help="PC 工程目录：查互通端缺了哪些控件")
+    three.add_argument("--code", nargs="*", default=[], help="界面代码文件：只报代码用到的控件")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "copy":
+            renames = dict(r.split("=", 1) for r in args.rename if "=" in r)
+            result = {"ok": True, **copy(args.source, args.dir, renames, args.page)}
+        elif args.action == "draft":
+            result = {"ok": True, **draft(args)}
+        else:
+            result = check(args.dir, args.only, args.pc, args.code)
+    except (ux.UxError, workspace.WorkspaceError, OSError) as error:
+        result = {"ok": False, "error": str(error)}
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
