@@ -113,3 +113,34 @@ def test_missing_highlight_is_reported():
         return [f["kind"] for f in s.differences("Tips", {"Width": 80, "Height": 16}, [item], [shown])[0]]
     assert look("先点金柳露") == ["文字颜色不同"]
     assert look("先点#c50F810金柳露#n") == []
+
+
+def test_first_run_drafts_pairs_and_never_passes(setup, tmp_path, monkeypatch, capsys):  # noqa: F811
+    controls, pairs, _, run, folder, _ = setup
+    ui = tmp_path / "2026shop.nxgui"
+    ui.mkdir()
+
+    def write(name, *children):
+        main = control("Panel", "Main", 0, 0, 300, 200, children=list(children))
+        (ui / f"2026shop_{name}_UI.mhprefab").write_text(json.dumps({"objects": [], "mhxy_data": {"MainMap": main}}, ensure_ascii=False), encoding="utf-8")
+    write("Dialog_Shop", controls["button"], controls["list"], {**controls["note"], "Text": "说明文字"}, {**controls["level"], "Text": "174级"})
+    write("Panel_Other", control("RichLabel", "A", 0, 0, 60, 14, Text="毫不相干"))
+    run()
+    (folder / "样式-PC.json").unlink()
+    values = {n: c.cell_contents for n, c in zip(run.__code__.co_freevars, run.__closure__)}
+    monkeypatch.setattr(p, "check", lambda *a, **k: {"problems": [], "files": 2, "notes": []})
+    monkeypatch.setattr(v.ux_preview, "shots", lambda *a, **k: {"shots": {}})
+    args = ["--root", str(values["root"]), "--global-config", str(values["config"]), "--link", LINK, "--page", "PC"]
+
+    def go(*more):
+        capsys.readouterr()
+        v.main([*args, *more])
+        return json.loads(capsys.readouterr().out)
+    assert "--dir" in go()["error"]
+    assert "九宫表" in go("--dir", str(ui))["error"]  # 项目不完整时不出一堆误报
+    (folder / "样式-PC.json").unlink()
+    monkeypatch.setattr(p, "grids", lambda *a: {"a": [1, 1, 1, 1]})
+    first = go("--dir", str(ui))
+    assert first["drafted"] == {"pairs": [f"Dialog_Shop → {pairs[0]['board']}"], "missing": ["Panel_Other"]}
+    assert not first["ok"] and "初稿" in first["problems"][0]
+    assert "drafted" not in go()  # 第二次用已有的，不覆盖

@@ -901,6 +901,30 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
     return decisions
 
 
+def guess(folder, boards, nodes, components, layout=None):
+    """给工程里每个界面找对应的画板和窗口，返回 (pairs, 没找到的界面)。同一个界面对上几个画板时都写上，用 as 区分。"""
+    layout, pairs, missing = layout or {}, [], []
+    mounted = {m["ui"] for one in layout.values() for m in one.get("mount", [])} | {one.get("ui") for one in layout.values()}
+    jobs, _ = ux_preview.plan(folder, layout)
+    for job in jobs:
+        if job["name"] in mounted:
+            continue  # 拼在别的窗口里一起比
+        top, controls = assembled(job, lambda f: Path(folder) / f, [])
+        shown = [c for c in controls if not c["hidden"] and (c["images"] or any(t for t, _ in c["labels"]))]
+        hits = []
+        for ident in boards:
+            window, draft, score = find_window(nodes[ident], top, controls, components, None)
+            exact = {squeeze(i["text"]) for i, c, _, same in match(draft or [], controls) if same and i["kind"] == "text"}
+            if window is not None and score >= max(8, len(shown) * 0.4) and len(exact) >= 2:
+                hits.append((score, ident))
+        best = max(hits, default=(0, None))[0]
+        hits = [h for h in sorted(hits, reverse=True) if h[0] >= best * 0.6]
+        pairs += [{"board": i, "ui": job["name"], **({"as": f"{job['name']}-{n + 1}"} if n else {})} for n, (_, i) in enumerate(hits)]
+        if not hits:
+            missing.append(job["name"])
+    return pairs, missing
+
+
 def run(args):
     key, _ = ux.parse_link(args.link)
     root, personal, global_config = workspace.paths(args.root, args.global_config)

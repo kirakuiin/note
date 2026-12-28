@@ -13,6 +13,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_accept  # noqa: E402
 import ux_prefab  # noqa: E402
 import ux_preview  # noqa: E402
 import ux_split as ux  # noqa: E402
@@ -57,25 +58,51 @@ def summary(checked, preview, styled, known, missed=()):
             "notes": checked["notes"] + styled["warnings"], "report": styled["report"]}
 
 
+def first_draft(args, key, folder, page, layout):
+    """第一次自查时自动写出 样式-<页>.json 初稿，返回 (配置, 没找到画板的界面)。"""
+    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
+    boards, nodes = ux_accept.select_page(data, page)
+    pairs, missing = ux_style.guess(args.dir, boards, nodes, (data.get("components") or {}, data.get("componentSets") or {}), layout)
+    config = {"dir": str(args.dir), "pairs": pairs, "decisions": {}}
+    workspace.atomic_write(folder / f"样式-{page}.json", json.dumps(config, ensure_ascii=False, indent=1).encode("utf-8"))
+    return config, missing
+
+
 def run(args):
     key, _ = ux.parse_link(args.link)
-    root, personal, _ = workspace.paths(args.root, args.global_config)
+    root, personal, global_config = workspace.paths(args.root, args.global_config)
+    workspace.require_initialized(root)
+    if not (global_config.parent / "figma-cache" / key / "file.json").is_file():
+        raise ux.UxError("还没拆稿，先运行 ux_split.py")
     page = args.page.strip().upper()
     folder = personal / "figma" / key
 
     def read(name):
         path = folder / f"{name}-{page}.json"
         return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-    config = read("样式")
+    config, drafted = read("样式"), None
+    if not config:
+        if not args.dir:
+            raise ux.UxError(f"还没有 样式-{page}.json：加 --dir <界面工程目录>，会自动写出对应关系的初稿")
+        config, missing = first_draft(args, key, folder, page, read("组合"))
+        drafted = {"pairs": [f"{p['ui']} → {p['board']}" for p in config["pairs"]], "missing": missing}
+        if not config["pairs"]:
+            raise ux.UxError(f"一个界面都没自动对上，自己在 样式-{page}.json 的 pairs 里写，格式见 ux-accept.md")
     if not config.get("dir"):
         raise ux.UxError(f"样式-{page}.json 里要写 dir（界面工程目录）")
+    if not ux_prefab.grids(root, page):
+        raise ux.UxError(f"{root} 里没有九宫表 share/ui_data/infovstylegrid_share.py，尺寸检查会大量误报；--root 要指向完整的项目")
     checked = ux_prefab.check(config["dir"], root=root)
     tests = [str(root.parent / "_test")]
     jobs, outside = ux_preview.plan(config["dir"], read("组合"), (), tests)
     packs = [str(ux_preview.PACK)] if ux_preview.PACK.is_dir() else []
     preview = ux_preview.shots(config["dir"], folder / f"图-{page}" / "预览", jobs, tests + packs, args.seconds, outside)
-    return summary(checked, preview, ux_style.run(args), config.get("known") or {},
-                   uncompared(config["dir"], config, read("组合")))
+    result = summary(checked, preview, ux_style.run(args), config.get("known") or {},
+                     uncompared(config["dir"], config, read("组合")))
+    if drafted:  # 猜的对应关系没人看过，不能直接算通过
+        result = {**result, "ok": False, "drafted": drafted}
+        result["problems"].insert(0, f"样式-{page}.json 是自动写的初稿：核对 drafted 里的对应关系，missing 里稿子画了的补上，再跑一次")
+    return result
 
 
 def main(argv=None):
@@ -86,6 +113,7 @@ def main(argv=None):
     parser.add_argument("--global-config", default=str(Path.home() / workspace.DIRECTORY / "config.json"))
     parser.add_argument("--link", required=True)
     parser.add_argument("--page", default="HT")
+    parser.add_argument("--dir", help="界面工程目录；只在第一次、还没有 样式-<页>.json 时用")
     parser.add_argument("--seconds", type=int, default=300, help="截图最多等多久")
     try:
         result = run(parser.parse_args(argv))
