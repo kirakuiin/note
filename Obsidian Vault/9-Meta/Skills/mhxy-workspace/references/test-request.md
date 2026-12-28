@@ -37,9 +37,10 @@
 3. **预览**：不加 `--apply` 运行，检查脚本组装的全部字段：
 
    ```text
-   python "<skill>/scripts/testreport.py" save --redmine-id <总单号> --patch "<模板名>" --cli-cover "<覆盖率 url>" --attention-file "<HTML 文件>" [--test-request-id <已有提测单 ID>]
+   python "<skill>/scripts/testreport.py" save --root "<项目>" --redmine-id <总单号> --patch "<模板名>" --cli-cover "<覆盖率 url>" --attention-file "<HTML 文件>" [--test-request-id <已有提测单 ID>]
    ```
 
+   - 输出的 `linshi` 不为空说明界面还有临时图，加 `--apply` 也不会保存，先按 `ux-prefab.md`「临时图」处理。界面工程没登记过的（`notes` 会提示）用 `--ui` 传目录。
    - 已有提测单时**必须**传 `--test-request-id` 更新它，不要重复新建；有多条时问用户更新哪一条。脚本会核对这张提测单存在且属于 `--redmine-id` 指定的总单，不符时报错，不会改成新建。
    - 更新时，脚本会保留服务端已填的字段（测试端口、代码／MOS 覆盖率、自测情况、测试指令、概率接管），只覆盖客户端负责的字段。
    - “测试需特别注意”已有内容时，脚本保留原文，在后面加一行“以下为客户端补充”再追加；再次保存只替换这一行之后的内容。被替换的旧内容列在 `attention_replaced`，其中有服务端后来补写的内容时，先请用户把它移到这一行之前。旧单子里没有这一行、而现有内容全是客户端写的，才加 `--replace-attention` 整段替换。

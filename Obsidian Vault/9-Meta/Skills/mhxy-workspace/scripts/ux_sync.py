@@ -23,6 +23,7 @@ from xml.etree import ElementTree
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_editor  # noqa: E402
+import ux_prefab  # noqa: E402
 import ux_split as ux  # noqa: E402
 import workspace  # noqa: E402
 
@@ -138,11 +139,11 @@ def settings(folder, url, missing, who, notify):
     return new, {k: v for k, v in new.items() if old.get(k) != v}
 
 
-def prepare(folder, url, who, notify, apply):
+def prepare(folder, url, who, notify, apply, root=None):
     missing = [n for n, data in on_server(url, list(pictures(folder)[0])).items() if data is None]
     link = config_url(url)
     new, changed = settings(folder, link, missing, who, notify)
-    problems, notes = [], []
+    problems, notes = ux_prefab.linshi_split(folder, sorted(folder.glob("*.mhprefab")), root)
     todo, newer = changes(folder)
     if newer:
         problems.append(f"服务器上有更新，先 svn update 工程目录再继续：{'、'.join(newer)}")
@@ -203,7 +204,7 @@ def main(argv=None):
             raise ux.UxError(f"{folder} 不是界面工程目录")
         url = test_url(Path(args.root).resolve())
         who = f"{os.environ.get('COMPUTERNAME', '')}:{os.environ.get('USERNAME', '')}"
-        result = prepare(folder, url, who, args.notify, args.apply) if args.action == "prepare" else check(folder, url)
+        result = prepare(folder, url, who, args.notify, args.apply, Path(args.root).resolve()) if args.action == "prepare" else check(folder, url)
     except (ux.UxError, OSError, ValueError, ElementTree.ParseError, subprocess.SubprocessError) as error:
         result = {"ok": False, "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=1))

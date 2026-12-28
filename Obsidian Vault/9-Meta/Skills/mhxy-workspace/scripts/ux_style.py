@@ -706,7 +706,7 @@ def differences(prefab, root, draft, controls, window_size=None, pictures=None, 
             add("位置或尺寸不同", item, control, "文字 %d,%d %d×%d" % target, "控件 %d,%d %d×%d" % box, f"文字{round(off[0])},{round(off[1])}")
     if window_size and max(abs(a - b) for a, b in zip(window_size, size[2:])) > MOVE:
         add("位置或尺寸不同", None, controls[0], "窗口 %d×%d" % window_size, "窗口 %d×%d" % size[2:])
-    temporary = sorted({f for c in controls for f in c["files"] if f.startswith("linshi/")})
+    temporary = sorted({f for c in controls for f in c["files"] if "linshi" in f.lower().split("/")[:-1]})
     if temporary:
         add("临时资源", None, None, "正式目录的资源", "、".join(temporary))
     return list(found.values()), skinned, dynamic

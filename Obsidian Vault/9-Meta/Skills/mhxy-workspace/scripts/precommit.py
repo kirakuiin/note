@@ -33,6 +33,7 @@ ENCODING_TOOL = "tools/check_py_source_encoding.py"
 LEFTOVERS = ((re.compile(r"\bpdb\b|\bbreakpoint\(\)"), "调试断点"),
              (re.compile(r"^\s*print\("), "新增 print"),
              (re.compile(r"mh_at_[0-9a-f]{32}"), "写死的设备 ID"),
+             (re.compile(r"""["'/]linshi/"""), "用了 linshi 临时图，提测前要换成正式图"),
              (re.compile(r"\b(?:sys|threading)\.(?:settrace|setprofile)\s*\("), "追踪器残留"),
              (re.compile(r"\b(?:exec_check_start|error_watch_start|error_watch_finish)\b|_error_watch_collector"),
               "自检模板残留"),

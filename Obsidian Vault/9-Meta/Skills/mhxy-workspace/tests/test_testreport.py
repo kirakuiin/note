@@ -101,7 +101,8 @@ class TestReportTests(unittest.TestCase):
             for argv, message in ((["prepare"], "--issue-id"), (["prepare", "--issue-id", "abc"], "--issue-id"),
                                   (["save"], "--redmine-id"), (["save", "--redmine-id", "8387a"], "--redmine-id"),
                                   (["save", "--redmine-id", "838743", "--test-request-id", "x"], "--test-request-id"),
-                                  (["save", "--redmine-id", "838743", "--attention-file", str(gbk)], "UTF-8")):
+                                  (["save", "--redmine-id", "838743", "--attention-file", str(gbk)], "UTF-8"),
+                                  (["save", "--redmine-id", "838743"], "--root")):
                 code, _, error, connect = self.run_main(argv)
                 self.assertEqual(code, 1, argv)
                 self.assertIn(message, error["error"])
@@ -110,7 +111,7 @@ class TestReportTests(unittest.TestCase):
     def test_update_requires_matching_request_and_never_falls_back_to_new(self):
         client = MagicMock()
         client.redmine_info.return_value = INFO
-        argv = ["save", "--redmine-id", "838743", "--test-request-id", "1790135449544", "--patch", "模板"]
+        argv = ["save", "--root", tempfile.gettempdir(), "--redmine-id", "838743", "--test-request-id", "1790135449544", "--patch", "模板"]
         for record in ({**EXISTING, "_id": "999"}, {**EXISTING, "redmineId": "1"}, {}):
             client.get_request.return_value = record
             code, _, error, _ = self.run_main(argv, client)
@@ -148,12 +149,16 @@ class TestReportTests(unittest.TestCase):
         client.get_request.return_value = {**EXISTING, "attition": f"{server}\n{t.CLIENT_HEADING}\n<p>旧</p>"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "attention.html"
-            argv = ["save", "--redmine-id", "838743", "--test-request-id", "1790135449544", "--attention-file", str(path), "--apply"]
+            argv = ["save", "--root", directory, "--redmine-id", "838743", "--test-request-id", "1790135449544", "--attention-file", str(path), "--apply"]
             path.write_text("<p>新</p>", encoding="utf-8")
             code, result, _, _ = self.run_main(argv, client)
             self.assertEqual((code, result["attention_replaced"], result["attention_issues"]), (0, "<p>旧</p>", []))
             self.assertEqual(client.save.call_args.args[0]["attition"], f"{server}\n{t.CLIENT_HEADING}\n<p>新</p>")
             client.save.reset_mock()
+            with patch.object(t, "linshi_gate", return_value=(["界面 A 还有临时图"], [])):
+                self.assertIn("界面 A", self.run_main(argv, client)[2]["error"])  # 有临时图不保存
+                self.assertEqual(self.run_main(argv[:-1], client)[1]["linshi"], ["界面 A 还有临时图"])  # 预览照常，列出来
+            client.save.assert_not_called()
             path.write_text("<div>新</div>", encoding="utf-8")
             self.assertEqual(self.run_main(argv, client)[0], 1)
             client.save.assert_not_called()

@@ -152,6 +152,72 @@ def copy(sources, target, renames, page):
     return {"copied": {str(p): f"{n}.mhprefab" for p, (_, _, n) in plan.items()}, "warnings": warnings}
 
 
+# ---------- 临时图 ----------
+
+LINSHI = "待出图.json"  # 个人目录里的登记，格式和含义见 ux_linshi.py
+
+
+def is_linshi(name):
+    """路径里任何一层目录叫 linshi 就是临时图，不只看开头。"""
+    return "linshi" in re.split(r"[\\/]", str(name).lower())[:-1]
+
+
+def linshi(data):
+    """界面用到的临时图：{去掉 wzife/ 的路径: [控件]}；两层数据都查，状态里换的图也算。"""
+    found = {}
+
+    def visit(value, where):
+        if isinstance(value, str) and is_linshi(value):
+            places = found.setdefault(value.replace("\\", "/").removeprefix("wzife/"), [])
+            if where not in places:
+                places.append(where)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                visit(item, f"{where}/{item.get('Name') or key[:-3]}".lstrip("/") if key.endswith("Map") and isinstance(item, dict) else where)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item, where)
+    if "mhxy_data" not in data or "objects" not in data:  # 认不出结构时整份都扫，不漏报
+        visit(data, "界面")
+        return found
+    for key, value in data["mhxy_data"].items():
+        visit(value, "" if key == "MainMap" else key)
+    runtime = set(found)
+    actors = {o["fuid"]: o.get("name") for o in data["objects"]}
+    for one in data["objects"]:
+        extra, found = found, {}
+        visit(one, str(one.get("name") or actors.get(one.get("parent")) or "根节点"))
+        extra, found = found, extra
+        for name, where in extra.items():
+            if name not in runtime:  # 运行时数据里有的已经写了完整层级
+                found.setdefault(name, []).extend(w for w in where if w not in found[name])
+    return {name: [w or "根节点" for w in where] for name, where in found.items()}
+
+
+def linshi_notes(root):
+    """登记过的临时图：waiting 等 GUI 出图，keep 是负责人确认可以保留的。"""
+    path = Path(root) / workspace.DIRECTORY / LINSHI
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+        return {k: {n.removeprefix("wzife/"): str(v) for n, v in (data.get(k) or {}).items()} for k in ("waiting", "keep")}
+    except (ValueError, AttributeError):
+        raise ux.UxError(f"{path} 不是能识别的登记文件") from None
+
+
+def linshi_split(folder, files, root):
+    """要处理的临时图，和登记过、先放行的：两组说明。"""
+    known, wrong, noted = linshi_notes(root) if root else {"waiting": {}, "keep": {}}, [], []
+    for path in files:
+        for name, where in linshi(json.loads(path.read_text(encoding="utf-8-sig"))).items():
+            why = known["waiting"].get(name) or known["keep"].get(name)
+            text = f"{path.name}：{'、'.join(where)} 用的是临时图 {name}"
+            if why:
+                noted.append(f"{text}（已登记：{why}）")
+            else:
+                wrong.append(f"{text}；用 ux_linshi.py match 找正式图换掉")
+    return wrong, noted
+
+
 # ---------- check ----------
 
 def picture(name, page, folder, root):
@@ -286,6 +352,9 @@ def check(folder, only=(), pc=None, root=None):
                 wrong.append(f"PC 没有对应的 {stem}")
         problems += [f"{path.name}：{w}" for w in wrong]
     notes = [f"找不到图，没查尺寸：{n}" for n in dict.fromkeys(lost)] if root else ["没查图片尺寸：要加 --root <项目>"]
+    wrong, noted = linshi_split(folder, files, root)
+    problems += wrong
+    notes += noted
     return {"ok": not problems, "files": len(files), "problems": problems, "notes": notes}
 
 
@@ -434,7 +503,7 @@ def find(images, page, folder, warnings):
 
 def choose(found, pictures):
     """从候选里挑：不要临时资源和工程里没有的；先看确定的，再看通用目录的。"""
-    usable = [f for f in found if not f[0].startswith("linshi/") and pictures.tcp(f[0])]
+    usable = [f for f in found if not is_linshi(f[0]) and pictures.tcp(f[0])]
     return min(usable, key=lambda f: (not f[1], not f[0].startswith(style.COMMON)), default=None)
 
 

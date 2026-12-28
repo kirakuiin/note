@@ -1,0 +1,130 @@
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testreport  # noqa: E402
+import ux_linshi as l  # noqa: E402
+import ux_prefab as p  # noqa: E402
+import ux_sync  # noqa: E402
+
+OLD, NEW = "linshi/a/plate.tcp", "common/plate.tcp"
+
+
+def write(path, name, state=None):
+    """一个窗口里放一张图；两层数据都写，编辑器层带 wzife/。"""
+    data = {"objects": [
+        {"parent": 0, "__type": "Actor", "type_name": "XWidget", "fuid": 1, "name": "Main", "component_list": [], "child_list": [2]},
+        {"parent": 1, "__type": "Actor", "type_name": "XActor", "fuid": 2, "name": "Plate", "component_list": [3], "child_list": []},
+        {"parent": 2, "type_name": "MVImage", "fuid": 3, "GridLocal": 1, "Filename": f"wzife/{name}",
+         "GridOffset": {"left": 6, "top": 6, "right": 6, "bottom": 6}}],
+        "mhxy_data": {"Name": path.name, "ResourceMode": "PC", "MainMap": {"Name": "Main", "Type": "Dialog", "Width": 300, "Height": 200, "ObjList": ["ImagePlate"], "ImagePlateMap": {
+            "Name": "Plate", "Type": "Image", "Width": 90, "Height": 40, "Flag": 0, "GridLocal": 1, "Filename": name, "GridInfo": [6, 6, 6, 6, 0]}}}}
+    if state:
+        data["mhxy_data"]["States"] = [{"Filename": state}]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(data, ensure_ascii=False, indent=2).encode())
+    return path
+
+
+@pytest.fixture
+def work(tmp_path):
+    root = tmp_path / "game/mhimage"
+    (root / ".mhxy-workspace").mkdir(parents=True)
+    write(tmp_path / "1x.nxgui/1x_Dialog_A_UI.mhprefab", OLD)
+    return root, tmp_path / "1x.nxgui"
+
+
+def note(root, **kinds):
+    (root / ".mhxy-workspace" / p.LINSHI).write_text(json.dumps(kinds), encoding="utf-8")
+
+
+def test_linshi_in_any_folder_level_but_not_in_names():
+    assert p.is_linshi("linshi/a.tcp") and p.is_linshi("wzife/x/linshi/a.tcp") and p.is_linshi("x\\Linshi\\a.tcp")
+    assert not p.is_linshi("x/linshi.tcp") and not p.is_linshi("linshi2/a.tcp")
+
+
+def test_lists_controls_and_state_pictures(work):
+    write(work[1] / "1x_Dialog_B_UI.mhprefab", NEW, state="x/linshi/s.tcp")
+    assert l.usages(work[1]) == {OLD: {"1x_Dialog_A_UI.mhprefab": ["Plate"]}, "x/linshi/s.tcp": {"1x_Dialog_B_UI.mhprefab": ["States"]}}
+
+
+def test_check_and_commit_only_let_registered_ones_pass(work, monkeypatch):
+    root, folder = work
+    files = sorted(folder.glob("*.mhprefab"))
+    assert any(OLD in t for t in p.check(folder)["problems"])
+    assert len(p.linshi_split(folder, files, root)[0]) == 1
+    note(root, waiting={"wzife/" + OLD: "GUI 小王"})
+    wrong, noted = p.linshi_split(folder, files, root)
+    assert not wrong and "GUI 小王" in noted[0]
+    monkeypatch.setattr(ux_sync, "on_server", lambda *_: {})
+    monkeypatch.setattr(ux_sync, "changes", lambda _: ({}, []))
+    monkeypatch.setattr(ux_sync.ux_editor, "call", lambda *a, **k: "[]")
+    assert ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)["ok"]
+    note(root)
+    assert not ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)["ok"]
+
+
+def test_test_request_blocks_waiting_ones_and_old_copies(work):
+    root, folder = work
+    assert l.gate(root)[1] and not l.gate(root)[0]  # 没登记工程只提示
+    figma = root / ".mhxy-workspace/figma/k"
+    figma.mkdir(parents=True)
+    (figma / "样式-PC.json").write_text(json.dumps({"dir": str(folder)}), encoding="utf-8")
+    note(root, waiting={OLD: "等图"})
+    assert len(l.gate(root)[0]) == 1
+    assert testreport.linshi_gate(root, [])[0]
+    write(folder / "1x_Dialog_A_UI.mhprefab", NEW)
+    write(root.parent / "_test/ui/1x_Dialog_A_UI.mhprefab", OLD)
+    assert l.gate(root)[0][0].startswith("_test")  # 工程换了但还没同步
+    note(root, keep={OLD: "界面负责人确认"})
+    assert not l.gate(root)[0]
+
+
+def test_nine_slice_finds_plate_of_another_size():
+    image = pytest.importorskip("PIL.Image")
+    small = image.new("RGBA", (40, 40), (200, 150, 100, 255))
+    small.paste((20, 20, 20, 255), (0, 0, 40, 5))
+    big = image.new("RGBA", (90, 70), (200, 150, 100, 255))
+    big.paste((20, 20, 20, 255), (0, 0, 90, 5))
+    assert l.same_picture(l.compare([big], [small], (6, 6, 6, 6)))
+    assert l.compare([big], [small], None) is None  # 没九宫不会拉伸
+    assert l.compare([big], [small], (6, 6, 0, 0)) is None  # 只有左右能拉，高度不同也不行
+    assert l.compare([big, big], [small], (6, 6, 6, 6)) is None  # 少一帧
+    marked = big.copy()
+    marked.paste((255, 0, 0, 255), (40, 30, 52, 42))  # 平均色差很小，但有一块明显不同
+    assert not l.same_picture(l.compare([marked], [small], (6, 6, 6, 6)))
+
+
+def test_replace_changes_both_layers_and_grid(work, monkeypatch):
+    root, folder = work
+    path = folder / "1x_Dialog_A_UI.mhprefab"
+    before = path.read_bytes()
+    monkeypatch.setattr(p, "grids", lambda *_: {"common/plate": [12, 13, 14, 15]})
+    monkeypatch.setattr(p, "picture", lambda name, *_: (40, 40, 0, 0) if name == NEW else None)
+    monkeypatch.setattr(l.ux_editor, "save", lambda files: [f.write_bytes(b) for f, b in files.items()] and [])
+    assert l.replace(folder, root, {OLD: NEW}, False)["changed"] == {path.name: 2} and path.read_bytes() == before
+    l.replace(folder, root, {OLD: NEW}, True)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    image, control = data["objects"][2], data["mhxy_data"]["MainMap"]["ImagePlateMap"]
+    assert image["Filename"] == f"wzife/{NEW}" and image["GridOffset"] == {"left": 12, "right": 13, "top": 14, "bottom": 15}
+    assert control["Filename"] == NEW and control["GridLocal"] == 0 and "GridInfo" not in control
+    assert image["Flag"] == control["Flag"] == 1  # 图 40×40、控件 90×40：只拉宽
+    assert not l.usages(folder)
+    with pytest.raises(l.ux.UxError):  # 已经换完，没有可换的
+        l.replace(folder, root, {OLD: NEW}, False)
+
+
+def test_replace_refuses_missing_or_temporary_target(work, monkeypatch):
+    root, folder = work
+    monkeypatch.setattr(p, "picture", lambda *_: None)
+    for target in ("linshi/b.tcp", "nowhere/b.tcp"):
+        with pytest.raises(l.ux.UxError):
+            l.replace(folder, root, {OLD: target}, False)
+
+
+def test_other_end_controls_are_found_by_name(work):
+    assert l.used_pictures(work[1]) == {"1x_Dialog_A_UI.mhprefab": {"Plate": OLD}}
