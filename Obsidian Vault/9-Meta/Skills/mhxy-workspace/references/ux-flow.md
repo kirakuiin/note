@@ -3,7 +3,7 @@
 用户只和主会话说话。看稿、定结构、认控件、分模块由 Claude 判断；脚本只做容易漏、容易错的核对和换算。
 
 ```
-策划文案 + 交互稿 → 需求、验收标准 → 界面 → 代码 → 验收 → HT 同样走一遍，只做和 PC 的差异 → 提测
+策划文案 + 交互稿 → 需求、验收标准 → 界面 → 界面工程提交并关联 SVN → 代码 → 验收 → HT 同样走一遍，只做和 PC 的差异 → 提测
 ```
 
 | 步骤 | 做法 | 做完要过的检查 |
@@ -11,6 +11,7 @@
 | 拆稿、需求 | [ux-doc.md](ux-doc.md) | `ux_need.py` |
 | 验收标准 | [ux-accept.md](ux-accept.md)「生成」 | `ux_accept.py build` |
 | 界面 | [ux-prefab.md](ux-prefab.md) | `ux_verify.py` |
+| 界面工程提交、关联 SVN | ux-prefab.md「提交并关联 SVN」 | `ux_sync.py check` |
 | 代码 | [engineering-principles.md](engineering-principles.md)，技能库的 `mh-ui-code-guide` | `code-review.md` |
 | 验收 | ux-accept.md「执行」「样式检查」 | 全部有结论 |
 
