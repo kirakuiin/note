@@ -1761,7 +1761,7 @@ def main(argv=None):
             return 2
         print(json.dumps(found, ensure_ascii=False, indent=1))
         return 0
-    run_id = time.strftime("%Y%m%d-%H%M%S")
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"  # 两端同一秒开跑时，截图不能进同一个目录
     report = run(root, args.devid, args.sources, args.settle, not args.no_init, run_id)
     path = root / REPORT_DIR / (run_id + ".json")
     if report["status"] != "blocked":

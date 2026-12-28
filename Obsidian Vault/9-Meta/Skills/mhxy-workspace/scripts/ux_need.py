@@ -16,6 +16,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept as accept  # noqa: E402
+import ux_effect  # noqa: E402
 import ux_split as ux  # noqa: E402
 import workspace  # noqa: E402
 
@@ -134,6 +135,13 @@ def check(boards, docs, page, skip=(), saved=None):
     return {**result, "ok": not problems, "problems": problems, "counts": dict(Counter(p.split("：")[0] for p in problems))}
 
 
+def without_effect(docs, page, folder):
+    """登记过、需求文档却没引用的效果图：界面样子以它为准，配图要换。"""
+    text = "".join(p.read_text(encoding="utf-8-sig") for p in documents(docs, page))
+    names = dict.fromkeys(Path(p).name for paths in ux_effect.references(folder, page).values() for p in paths)
+    return [f"需求文档没引用效果图：{n}" for n in names if not re.search(r"\]\([^)\n]*" + re.escape(n), text)]
+
+
 def load_boards(root_arg, global_arg, link, page):
     """返回 (稿子 key, 存稿子结果的目录, 这一页的画板, HT 里和 PC 一字不差、不用再写的说明)；只读缓存。"""
     key, _ = ux.parse_link(link)
@@ -174,6 +182,10 @@ def main(argv=None):
         _, folder, boards, same = load_boards(args.root, args.global_config, args.link, args.page)
         notes = read_notes(folder, args.page)
         result = check(boards, args.docs, args.page, [*(notes.get("skip") or {}), *same], notes.get("pc_items"))
+        if lost := without_effect(args.docs, args.page, folder):
+            result.update(ok=False, problems=result["problems"] + lost)
+        if note := ux_effect.state(folder, args.page):
+            result["effect"] = note
         if args.confirm and args.page == "HT" and result["ok"]:
             notes["pc_items"] = snapshot(documents(args.docs, "PC"))
             workspace.atomic_write(folder / "需求-HT.json", json.dumps(notes, ensure_ascii=False, indent=1).encode("utf-8"))

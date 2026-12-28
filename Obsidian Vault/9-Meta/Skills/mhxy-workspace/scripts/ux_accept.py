@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_effect  # noqa: E402
 import ux_split as ux  # noqa: E402
 import workspace  # noqa: E402
 
@@ -243,12 +244,14 @@ def expanded(item):
     return item.get("result", "未验") not in PASSED + ("服务端负责",)
 
 
-def render(doc, data, key, page, boards, pictures):
+def render(doc, data, key, page, boards, pictures, effects=None, note=""):
+    effects = effects or {}
     items = doc["items"]
     questions = {q: question(v)["q"] for q, v in (doc.get("questions") or {}).items() if not question(v).get("answer")}
     out = [f"# {data.get('name', key)}：{page} 验收文档", "",
            f"由 `ux_accept.py` 从 `验收-{page}.json` 生成，不要直接改本文件；绑定和结论写进 JSON 后重新生成。",
            f"稿子版本 {data.get('version', '?')}，修改时间 {data.get('lastModified', '?')}，共 {len(items)} 条。", ""]
+    out += [f"> {note}", ""] if note else []
     if any(i.get("result", "未验") != "未验" for i in items):
         out += summary(items) + [""]
     out += decided(doc)
@@ -262,6 +265,10 @@ def render(doc, data, key, page, boards, pictures):
     if done:
         out += ["## 已通过", "", "操作、预期和绑定见 JSON。", ""] + [
             f"- {i['id']} {i['title']}" + (f"：{ux.flat(i['note'])}" if i.get("note") else "") for i in done]
+    again = [b for b in boards if effects.get(b) and not any(i["board"] == b and expanded(i) for i in items)]
+    if again:
+        out += ["", "## 对照效果图", "", "这些界面的条目都通过了，但样子要以后来的效果图为准：拿界面截图逐张对，不一致的改界面。"]
+        out += [t for b in again for t in ["", f"### {ux.names(boards[b])}"] + [x for p in effects[b] for x in ("", f"![效果图](<{p}>)")]]
     for board_id, board in boards.items():
         rows = [i for i in items if i["board"] == board_id and expanded(i)]
         if not rows:
@@ -269,6 +276,8 @@ def render(doc, data, key, page, boards, pictures):
         link = f"https://www.figma.com/design/{key}/?node-id={board_id.replace(':', '-')}"
         out += ["", f"## {ux.names(board)}", "", f"[稿子]({link})"]
         shown = dict.fromkeys(pictures[board_id, t] for t in [MAIN] + [s["title"] for s in board["sections"]])
+        if effects.get(board_id):
+            out += ["", "**效果图**：界面样子以它为准，操作、文字和规则看后面的稿子。"] + [t for p in effects[board_id] for t in ("", f"![效果图](<{p}>)")]
         for path in shown:
             title = next(t for (b, t), p in pictures.items() if b == board_id and p == path)
             out += ["", f"![{title}]({path})"]
@@ -278,7 +287,7 @@ def render(doc, data, key, page, boards, pictures):
             out += ["", f"### {i['id']} {i['title']}", "", f"- **方式**：{'，'.join(tags)}", f"- **前置**：{i['pre']}",
                     f"- **操作**：{' → '.join(as_list(i['steps']))}", "- **应看到**："] + [f"  - {e}" for e in as_list(i["expect"])]
             out += [f"- **UX 原文**：{'；'.join(source) or '无，按常理补充'}",
-                    f"- **对照图**：{'、'.join(dict.fromkeys(pictures[board_id, s] for s in as_list(i['sections'])))}",
+                    f"- **对照图**：{'、'.join(dict.fromkeys([*effects.get(board_id, []), *(pictures[board_id, s] for s in as_list(i['sections']))]))}",
                     f"- **绑定**：{ux.flat(i.get('bind') or '待补')}",
                     f"- **结论**：{i.get('result', '未验')}" + (f"。{ux.flat(i['note'])}" if i.get("note") else "")]
     return "\n".join(out) + "\n"
@@ -315,10 +324,11 @@ def run(args):
     shown = {i["board"] for i in doc["items"] if expanded(i)}  # 没有展开条目的画板不用裁图
     pictures = crop({b: boards[b] for b in boards if b in shown}, nodes, cache, folder / f"图-{page}", f"图-{page}", data)
     report = folder / f"验收-{page}.md"
-    workspace.atomic_write(report, render(doc, data, key, page, {b: boards[b] for b in boards if b in shown}, pictures).encode("utf-8"))
+    workspace.atomic_write(report, render(doc, data, key, page, boards, pictures,
+                                             ux_effect.references(folder, page), ux_effect.state(folder, page)).encode("utf-8"))
     return {"report": str(report), "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
             "results": dict(Counter(i.get("result", "未验") for i in doc["items"])),
-            "not_in_scope": [ux.names(boards[b]) for b in boards if b not in scope]}
+            "effect": ux_effect.state(folder, page) or "已用 GUI 效果图", "not_in_scope": [ux.names(boards[b]) for b in boards if b not in scope]}
 
 
 def main(argv=None):

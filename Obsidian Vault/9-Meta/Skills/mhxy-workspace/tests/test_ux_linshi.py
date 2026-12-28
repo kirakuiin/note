@@ -186,3 +186,25 @@ def test_lone_grid_left_from_old_picture():
     assert look((0, 0, 0, 0)) == [1, 0]
     assert look((1, 1, 1, 1)) == [0, 1]
     assert look((5, 6, 7, 8)) == look((0, 0, 0, 0), GridLocal=0) == look((0, 0, 0, 0), Flag=0) == [0, 0]
+
+
+def test_refill_only_touches_cleared_editor_grids(work, monkeypatch):
+    root, folder = work
+    file = write(folder / "1x_Dialog_A_UI.mhprefab", NEW)
+    monkeypatch.setattr(p, "grids", lambda *a: {"common/plate": [5, 6, 7, 8]})
+    monkeypatch.setattr("ux_editor.save", lambda files: [f.write_bytes(d) for f, d in files.items()] and [])
+
+    def put(**values):
+        data = json.loads(file.read_text(encoding="utf-8"))
+        data["objects"][2].update(values)
+        file.write_bytes(json.dumps(data, ensure_ascii=False, indent=2).encode())
+        return data
+    zero = dict.fromkeys(("left", "top", "right", "bottom"), 0)
+    for values in ({"GridLocal": 0, "Flag": 0, "GridOffset": zero}, {"GridLocal": 1, "Flag": 3}, {"GridLocal": 0, "Flag": 3, "GridOffset": {**zero, "top": 2}}):
+        put(**values)
+        assert p.refill(folder, root, apply=True)["count"] == 0
+    before = put(GridOffset=zero)
+    assert p.refill(folder, root)["count"] == 1 and json.loads(file.read_text(encoding="utf-8")) == before  # 只预览
+    p.refill(folder, root, apply=True)
+    before["objects"][2]["GridOffset"] = {"left": 5, "top": 7, "right": 6, "bottom": 8}
+    assert json.loads(file.read_text(encoding="utf-8")) == before

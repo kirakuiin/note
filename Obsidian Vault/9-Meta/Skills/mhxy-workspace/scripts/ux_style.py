@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept as accept  # noqa: E402
+import ux_effect  # noqa: E402
 import tcp_view  # noqa: E402
 import ux_preview  # noqa: E402
 import ux_split as ux  # noqa: E402
@@ -796,7 +797,24 @@ def mark(cache, board_id, board, window, found, target, real=None):
     return True
 
 
-def render(name, page, reports, decisions, warnings):
+def shot_name(title):
+    """预览截图的文件名：prefab 名去掉工程前缀和 _UI。"""
+    found = re.search(r"(?:^|_)((?:Dialog|Panel)_.+?)(?:_UI)?(?:\.mhprefab)?$", title)
+    return found[1] if found else title
+
+
+def beside_effect(reports, effects, folder):
+    """有效果图的界面：效果图和我们的截图放一起看，最终要和效果图一致。"""
+    out = []
+    for board in dict.fromkeys(r["board_id"] for r in reports if r["board_id"] in effects):
+        some = [r for r in reports if r["board_id"] == board]
+        out += ["", f"### {some[0]['board']}"] + [t for p in effects[board] for t in ("", f"![效果图](<{p}>)")]
+        shots = [r for r in some if (folder / r["real"]).is_file()]
+        out += [t for r in shots for t in ("", f"![现在：{r['prefab']}](<{r['real']}>)")] or ["", "还没有界面截图，先跑 ux_verify.py。"]
+    return ["", "## 效果图对照", "", "界面样子以效果图为准：逐张比布局、间距、用图、颜色。和下面稿子的差异冲突时，照效果图改，差异记“不是问题”并写明效果图是这样。"] + out if out else []
+
+
+def render(name, page, reports, decisions, warnings, beside=()):
     rows = [f for r in reports for f in r["found"]]
     left = [f for f in rows if f["id"] not in decisions]
     listed = lambda r: [f for f in r["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]
@@ -813,6 +831,7 @@ def render(name, page, reports, decisions, warnings):
             "| prefab | 稿子画板 | 对上 | 由代码填 | 窗口皮肤 | 不是问题 |", "| --- | --- | --- | --- | --- | --- |"]
     out += [f"| {r['prefab']} | {r['board']} | {r['matched']}/{r['items']} | {r['dynamic']} | {r['skin'] or '-'} | {len(r['found']) - len(listed(r))} |"
             for r in reports]
+    out += beside
     for r in reports:
         if not listed(r):
             continue
@@ -879,7 +898,7 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
             used.setdefault(title, set()).update(covered(draft + [{"kind": "image", "rect": r, "names": []} for r in shapes(window)], controls))
         found, skinned, dynamic = differences(title, top, draft, controls, rect(window)[2:], pictures, board)
         picture = f"图-{page}/样式-{Path(title).stem}.png"
-        reports.append({"prefab": title, "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
+        reports.append({"prefab": title, "board_id": pair["board"], "real": f"图-{page}/预览/{shot_name(pair.get('ui') or title)}.png", "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
                         "items": len(draft), "matched": sum(1 for m in match(draft, controls) if m[1]), "skin": top.get("Filename"),
                         "skinned": skinned, "dynamic": dynamic, "found": found, "picture": picture})
         windows.append((pair["board"], board, window, folder / f"图-{page}" / "预览" / f"{pair.get('ui') or title}.png"))
@@ -961,9 +980,11 @@ def run(args):
         raise ux.UxError("pairs 是空的")
     used = {pair["board"] for pair in config["pairs"]}
     warnings += [f"画板“{ux.names(b)}”没有对应的 prefab" for i, b in boards.items() if i not in used]
+    warnings += [note] if (note := ux_effect.state(folder, page)) else []
     ids = {f["id"] for r in reports for f in r["found"]}
     report = folder / f"样式-{page}.md"
-    workspace.atomic_write(report, render(data.get("name", key), page, reports, decisions, warnings).encode("utf-8"))
+    workspace.atomic_write(report, render(data.get("name", key), page, reports, decisions, warnings,
+                                             beside_effect(reports, ux_effect.references(folder, page), folder)).encode("utf-8"))
     return {"report": str(report), "prefabs": {r["prefab"]: {"frame": r["frame"], "items": r["items"], "matched": r["matched"],
             "differences": dict(Counter(f["kind"] for f in r["found"]))} for r in reports},
             "open": len(ids - set(decisions)),

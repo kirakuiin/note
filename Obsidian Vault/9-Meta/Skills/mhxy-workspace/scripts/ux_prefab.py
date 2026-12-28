@@ -6,6 +6,7 @@
          九宫格查工程的表；找不到的列出名字和位置。按图找的结果拼成一张核对图。第一次查要几分钟，放后台跑。
   pictures  取图：--art 按美术给的 SVN 地址只更新那一个目录；--frame 列出稿子窗口用到的图对应哪个资源，工程里没有的导出稿子原图。
   check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --root 时再查图片尺寸，给 --pc 时再查互通端缺了哪些控件。
+  grids  编辑器数据里被清零的九宫按总表补回，运行时数据不动；不加 --apply 只列出要改的。
 
 改已有 prefab 用 ux_editor.save() 写，编辑器里开着的会跟着重新载入。退出码：0 成功；1 失败或检查有问题。
 """
@@ -243,6 +244,40 @@ def measured(nodes, codes):
     return found
 
 
+def cleared_grids(nodes, table):
+    """会拉伸、总表里有九宫、编辑器数据却全是 0 的图：[(控件, 组件, 总表的值)]。单独九宫的归 lone_grids。"""
+    found = []
+    for where, _, components, _ in nodes:
+        for one in components:
+            own, name = one.get("GridOffset"), re.sub(r"^wzife(_ht)?/|\.tcp$", "", str(one.get("Filename") or "")).lower()
+            shared = (table.get(name) or [0])[:4]
+            if own is not None and one.get("Flag") and not one.get("GridLocal") and any(shared) and not any(own.values()):
+                found.append((where, one, shared))
+    return found
+
+
+def refill(folder, root, only=(), apply=False):
+    """补回清零的九宫，只写编辑器数据的 GridOffset。"""
+    import ux_editor
+    folder, files, changed = Path(folder), {}, {}
+    page = "HT" if folder.name.startswith("M") else "PC"
+    if not (table := grids(Path(root), page)):
+        raise ux.UxError(f"{root} 里读不到九宫总表")
+    table.update(slices(folder / "grid.txt"))
+    for path in sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only):
+        data, text = load(path)
+        if not (found := cleared_grids(tree(data)[0], table)):
+            continue
+        if not writable_format(data, text):
+            raise ux.UxError(f"{path.name} 的格式和编辑器写的不同，先在编辑器里存一次")
+        for _, one, (left, right, top, bottom) in found:
+            one["GridOffset"] = {"left": left, "top": top, "right": right, "bottom": bottom}
+        changed[path.name] = [f"{where} {Path(one['Filename']).stem} {shared}" for where, one, shared in found]
+        files[path] = dump(data, text)
+    popups = ux_editor.save(files) if apply and files else []
+    return {"applied": apply, "count": sum(map(len, changed.values())), "changed": changed, "popups": popups}
+
+
 def lone_grids(nodes, table):
     """勾了单独九宫（GridLocal）的图：换图后常留着旧图的值。返回 (清零的, 和总表不同的)。"""
     wrong, noted = [], []
@@ -379,6 +414,8 @@ def check(folder, only=(), pc=None, root=None):
             wrong += found
             lost += missing
             wrong += measured(nodes, codes.get(re.sub("^M(?=\\d)", "", path.name), []))
+            if zero := cleared_grids(nodes, tables[page]):
+                wrong.append(f"{len(zero)} 处九宫被清零（{'、'.join(w for w, _, _ in zero[:3])}…），编辑器里看不到九宫；用 grids --apply 按总表补回")
             found, noted = lone_grids(nodes, tables[page])
             wrong += found
             extra += [f"{path.name}：{n}" for n in noted]
@@ -771,6 +808,11 @@ def main(argv=None):
     three.add_argument("--root", help="项目目录：再查按钮的框和图是否一样大、光效盖不盖得满按钮")
     three.add_argument("--only", nargs="*", default=[])
     three.add_argument("--pc", help="PC 工程目录：列出互通端比 PC 少的控件；代码用没用到由 ux_code.py 查")
+    five = sub.add_parser("grids", help="按总表补回被清零的九宫")
+    five.add_argument("--dir", required=True)
+    five.add_argument("--root", required=True, help="项目目录，九宫总表在里面")
+    five.add_argument("--only", nargs="*", default=[])
+    five.add_argument("--apply", action="store_true", help="写文件")
     four = sub.add_parser("pictures", help="取图：更新美术上传的目录，列出稿子窗口用到的图对应哪个资源，没有的导出原图")
     four.add_argument("--art", help="美术给的 SVN 地址（含 pencil_res/），只更新这个目录")
     four.add_argument("--root", default=".")
@@ -785,6 +827,8 @@ def main(argv=None):
             result = {"ok": True, **copy(args.source, args.dir, renames, args.page)}
         elif args.action == "draft":
             result = {"ok": True, **draft(args)}
+        elif args.action == "grids":
+            result = {"ok": True, **refill(args.dir, args.root, args.only, args.apply)}
         elif args.action == "pictures":
             result = {"ok": True, **fetch(args)}
         else:
