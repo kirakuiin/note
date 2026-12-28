@@ -177,6 +177,10 @@ def check(folder, only=(), pc=None, code=()):
             box = next((c for c in components if c["type_name"] == "UITransform"), {})
             if "position" in box and max(abs(box["position"]["x"] - (control.get("X") or 0)), abs(-box["position"]["y"] - (control.get("Y") or 0))) > 1:
                 wrong.append(f"{where or '根节点'} 两层数据的位置不同")
+            if control.get("Type") == "Button" and "Text" not in control:
+                wrong.append(f"{where} 没填文字，游戏里会显示“新按钮”；不要文字就填空")
+            if data["mhxy_data"].get("ResourceMode") == "HT" and "宋体" in str(control.get("Font")):
+                wrong.append(f"{where} 用的是{control['Font']}，互通端界面用华康圆体")
         if pc:
             stem = re.sub("^M", "", path.stem)
             other = Path(pc) / f"{stem}.mhprefab"
