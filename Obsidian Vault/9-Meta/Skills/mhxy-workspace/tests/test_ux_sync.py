@@ -1,0 +1,91 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import ux_sync as s  # noqa: E402
+
+URL, LINK = "https://h/x/_test", "svn://h/x/_test"
+
+
+@pytest.fixture
+def folder(tmp_path):
+    one = tmp_path / "M1x.nxgui"
+    (one / "_test_ht/wzife_ht/a").mkdir(parents=True)
+    (one / "autoimage").mkdir()
+    (one / "autoimage/t.png").write_bytes(b"x")
+    (one / "M1x_Panel_A_UI.mhprefab").write_bytes(b'{"a":\r\n["wzife/a/p.tcp", "a/q.tcp"]}')
+    (one / "_test_ht/wzife_ht/a/p.tcp").write_bytes(b"p")
+    (one / "_test_ht/wzife_ht/a/q.tcp").write_bytes(b"q")
+    (one / "_test_ht/wzife_ht/a/unused.tcp").write_bytes(b"u")
+    return one
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    """假的服务器：server 是 _test 里的文件，status 是工程的 svn status。"""
+    data = {"server": {}, "status": "", "documents": []}
+
+    def svn(*args, **_):
+        if args[0] == "cat":
+            found = data["server"].get(args[1][len(URL) + 1:-1])
+            return subprocess.CompletedProcess(args, found is None, found or b"", b"" if found is not None else data.get("error", b"svn: E200009: x"))
+        return subprocess.CompletedProcess(args, 0, f"<status><target>{data['status']}</target></status>".encode(), b"" if data["status"] else b"svn: warning: W155010: x")
+
+    monkeypatch.setattr(s, "svn", svn)
+    monkeypatch.setattr(s.ux_editor, "call", lambda *a, **k: json.dumps(data["documents"]))
+    return data
+
+
+def entry(path, item, newer=False):
+    return f'<entry path="{path}"><wc-status item="{item}"/>{"<repos-status item=" + chr(34) + "modified" + chr(34) + "/>" if newer else ""}</entry>'
+
+
+def test_first_commit_lists_files_and_links_branch(folder, fake):
+    got = s.prepare(folder, URL, "PC:me", "me@x", False)
+    assert got["ok"] and not got["config_written"] and not (folder / s.CONFIG).exists()
+    assert len(got["commit"]) == 4 and not any("autoimage" in n for n in got["commit"])
+    got = s.prepare(folder, URL, "PC:me", "me@x", True)
+    config = json.loads((folder / s.CONFIG).read_text(encoding="utf-8"))
+    assert got["config_written"] and s.CONFIG in got["commit"]
+    assert config["_test_svn"] == [LINK] and config["active_sync_project"] is True and config["active_sync_user"] == "PC:me"
+    assert config["custom_sync_tcps"] == ["_test_ht/wzife_ht/a/p.tcp", "_test_ht/wzife_ht/a/q.tcp"]
+
+
+def test_only_missing_pictures_are_added(folder, fake):
+    fake["server"] = {"wzife_ht/a/p.tcp": b"p"}
+    (folder / s.CONFIG).write_text(json.dumps({**s.DEFAULT, "_test_svn": [LINK], "notify_popos": ["a"], "py_svn": ["keep"]}), encoding="utf-8")
+    fake["status"] = entry(".", "normal")
+    got = s.prepare(folder, URL, "PC:me", None, True)
+    assert got["config_changes"] == {"custom_sync_tcps": ["_test_ht/wzife_ht/a/q.tcp"], "active_sync_project": True, "active_sync_user": "PC:me"}
+    assert got["commit"] == {s.CONFIG: "修改"}
+    assert json.loads((folder / s.CONFIG).read_text(encoding="utf-8"))["py_svn"] == ["keep"]
+    fake["server"]["wzife_ht/a/q.tcp"] = b"q"
+    assert s.prepare(folder, URL, "PC:me", None, False)["config_changes"] == {}
+
+
+def test_problems_block_writing(folder, fake):
+    fake["status"] = entry(".", "normal") + entry("grid.txt", "none", True)
+    fake["documents"] = [{"path": "M1x.nxgui/M1x_Panel_A_UI.mhprefab", "is_modified": True}]
+    got = s.prepare(folder, URL, "PC:me", None, True)
+    assert not got["ok"] and len(got["problems"]) == 2 and not (folder / s.CONFIG).exists()
+
+
+def test_check_compares_with_server(folder, fake):
+    fake["status"] = entry(".", "normal")
+    fake["server"] = {"ui_ht/M1x_Panel_A_UI.mhprefab": b'{"a":\n["wzife/a/p.tcp", "a/q.tcp"]}', "wzife_ht/a/p.tcp": b"old"}
+    got = s.check(folder, URL)
+    assert got["problems"] == ["wzife_ht/a/p.tcp：和工程里的不一样", "wzife_ht/a/q.tcp：没同步过去"]
+    fake["server"].update({"wzife_ht/a/p.tcp": b"p", "wzife_ht/a/q.tcp": b"q"})
+    got = s.check(folder, URL)
+    assert got["ok"] and "unused.tcp" in got["notes"][0]
+
+
+def test_network_error_is_not_missing(folder, fake, monkeypatch):
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    fake["error"] = b"svn: E170013: Unable to connect"
+    with pytest.raises(s.ux.UxError):
+        s.check(folder, URL)

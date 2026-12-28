@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""界面工程提交、关联 SVN 前后的检查。提交本身不在这里做。
+
+    ux_sync.py prepare --root <项目> --dir <界面工程> [--apply]   提交前：该提交哪些文件，关联配置要改什么；--apply 只写配置文件
+    ux_sync.py check   --root <项目> --dir <界面工程>             同步后：服务器上项目的 _test 和工程逐个对比
+
+关联靠工程里的 sync_config_for_uistaff.json：_test_svn 填项目 _test 的地址；active_sync_project 为 true 时，提交后系统整个
+工程同步一次，做完改回 false；is_auto 为 true 时以后每次提交自动同步。工程自带的图有的不会跟着同步（2026-12-28 实测，没过去的
+都和 PC 同名图内容相同），界面引用了、服务器上没有的都写进 custom_sync_tcps。
+退出码：0 没有问题；1 有问题或没跑成。
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from xml.etree import ElementTree
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_editor  # noqa: E402
+import ux_split as ux  # noqa: E402
+import workspace  # noqa: E402
+
+CONFIG = "sync_config_for_uistaff.json"
+LOCAL = ("autoimage", "png2tcp", "workspace_temp_not_commit.json")  # 编辑器在本机留下的，不提交
+DEFAULT = {"_test_svn": [], "active_sync_mhprefab": [], "active_sync_project": False, "active_sync_user": "", "custom_sync_blueprints": [],
+           "custom_sync_pngs": [], "custom_sync_tcps": [], "is_auto": True, "is_filter_trunk_res": True, "is_sync_all": True,
+           "is_sync_mhprefab_res": True, "is_sync_remove": True, "not_sync_content": [], "notify_popos": [], "py_svn": []}
+
+
+def svn(*args, cwd=None, timeout=60):
+    return subprocess.run(["svn", *args, "--non-interactive"], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+
+
+def svn_ok(*args, **options):
+    done = svn(*args, **options)
+    if done.returncode:
+        raise ux.UxError(f"svn {args[0]} 失败：{done.stderr.decode('gbk', 'replace').strip()[:300]}")
+    return done.stdout
+
+
+def test_url(root):
+    """项目 _test 的地址，按本机工作副本的写法。"""
+    return svn_ok("info", "--show-item", "url", str(root.parent / "_test")).decode().strip()
+
+
+def config_url(url):
+    """关联配置里统一写 svn://，其他部分不变。"""
+    return re.sub(r"^https?://", "svn://", url)
+
+
+def art_root(folder):
+    """工程自带图的目录：互通端 _test_ht，PC _test_pc。"""
+    return folder / ("_test_ht" if folder.name.startswith("M") else "_test_pc")
+
+
+def pictures(folder):
+    """工程自带的图，分成界面引用的和没引用的，都是 {相对 _test 的路径: 文件}。"""
+    root, names = art_root(folder), set()
+    for prefab in folder.glob("*.mhprefab"):
+        text = json.dumps(json.loads(prefab.read_text(encoding="utf-8-sig")), ensure_ascii=False)
+        names.update(n.replace("\\", "/").removeprefix("wzife/").lower() for n in re.findall(r'"([^"]+\.tcp)"', text))
+    used, unused = {}, {}
+    for path in sorted(root.rglob("*.tcp")):
+        name = path.relative_to(root).as_posix()
+        (used if name.split("/", 1)[1].lower() in names else unused)[name] = path
+    return used, unused
+
+
+def on_server(url, paths):
+    """服务器上这些文件的内容 {路径: 字节}，没有的是 None；查不成就抛出，不当成没有。"""
+    def one(path):
+        for wait in (1, 3, 0):  # 同时连接太多会被服务器拒绝，等一下再试
+            done = svn("cat", f"{url}/{path}@", timeout=40)
+            if not done.returncode:
+                return done.stdout
+            error = done.stderr.decode("gbk", "replace")
+            if "E170013" not in error:
+                break
+            time.sleep(wait)
+        if re.search(r"E160013|E195012|W160013|E200009", error) and "E170013" not in error:
+            return None
+        raise ux.UxError(f"读不到服务器上的 {path}：{error.strip()[:200]}")
+
+    with ThreadPoolExecutor(4) as pool:
+        return dict(zip(paths, pool.map(one, paths)))
+
+
+def changes(folder):
+    """工程里要提交的文件、服务器上比本地新的文件。工程目录还没进 SVN 时列出全部文件。"""
+    def skip(name):
+        return name.split("/")[0] in LOCAL
+
+    everything = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+    done = svn("status", "-u", "--xml", ".", cwd=folder)
+    text = done.stdout.decode("utf-8", "replace")
+    entries = [e for e in ElementTree.fromstring(text).iter("entry")] if "</status>" in text else []
+    top = next((e for e in entries if e.get("path") == "."), None)
+    if done.returncode or b"W155010" in done.stderr or b"W155007" in done.stderr or top is not None and top.find("wc-status").get("item") == "unversioned":
+        if not re.search(rb"W15500[70]|W155010", done.stderr) and top is None:
+            raise ux.UxError(f"查不了工程的 SVN 状态：{done.stderr.decode('gbk', 'replace').strip()[:300]}")
+        return {n: "新增" for n in everything if not skip(n)}, []
+    todo, newer = {}, []
+    for entry in entries:
+        name, state = entry.get("path").replace("\\", "/"), entry.find("wc-status").get("item")
+        if name == "." or skip(name):
+            continue
+        if entry.find("repos-status") is not None:
+            newer.append(name)
+        if state in ("unversioned", "added"):
+            todo.update({n: "新增" for n in everything if n == name or n.startswith(name + "/")})
+        elif state not in ("normal", "none", "external", "ignored"):
+            todo[name] = {"modified": "修改", "deleted": "删除", "missing": "本地没了，SVN 里还有", "conflicted": "冲突"}.get(state, state)
+    return todo, newer
+
+
+def settings(folder, url, missing, who, notify):
+    """关联配置应有的样子；已有的其他设置都保留。"""
+    path = folder / CONFIG
+    old = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+    new = {**DEFAULT, **old}
+    linked = url in new["_test_svn"]
+    if not linked:
+        new["_test_svn"] = [*new["_test_svn"], url]
+    listed = new["custom_sync_tcps"]
+    extra = [p for p in (f"{art_root(folder).name}/{n}" for n in missing) if not any(p == x or p.startswith(x.rstrip("/") + "/") for x in listed)]
+    new["custom_sync_tcps"] = [*listed, *extra]
+    new["is_auto"] = True
+    if notify and not new["notify_popos"]:
+        new["notify_popos"] = [notify]
+    if not linked or extra:
+        new.update(active_sync_project=True, active_sync_user=who)
+    return new, {k: v for k, v in new.items() if old.get(k) != v}
+
+
+def prepare(folder, url, who, notify, apply):
+    missing = [n for n, data in on_server(url, list(pictures(folder)[0])).items() if data is None]
+    link = config_url(url)
+    new, changed = settings(folder, link, missing, who, notify)
+    problems, notes = [], []
+    todo, newer = changes(folder)
+    if newer:
+        problems.append(f"服务器上有更新，先 svn update 工程目录再继续：{'、'.join(newer)}")
+    problems += [f"{n}：{s}，先处理" for n, s in todo.items() if s in ("冲突", "本地没了，SVN 里还有")]
+    others = [u for u in new["_test_svn"] if u != link]
+    if others:
+        problems.append(f"还关联着别的分支，会一起同步过去，确认要不要留：{'、'.join(others)}")
+    if not new["notify_popos"]:
+        notes.append("没写同步结果通知谁，用 --notify <邮箱> 补上")
+    try:
+        unsaved = [d["path"] for d in json.loads(ux_editor.call("document.list", 15)) if d.get("is_modified") and folder.name in str(d.get("path"))]
+        problems += [f"编辑器里有没保存的改动：{p}" for p in unsaved]
+    except (ux.UxError, ValueError) as error:
+        notes.append(f"没查编辑器里有没有没保存的改动：{error}")
+    if changed and apply and not problems:
+        workspace.atomic_write(folder / CONFIG, json.dumps(new, ensure_ascii=False, indent=4).encode("utf-8"))
+        todo.setdefault(CONFIG, "修改")
+    return {"ok": not problems, "problems": problems, "notes": notes, "config_changes": changed,
+            "config_written": bool(changed and apply and not problems), "commit": todo}
+
+
+def check(folder, url):
+    prefabs = {f"{'ui_ht' if folder.name.startswith('M') else 'ui'}/{p.name}": p for p in sorted(folder.glob("*.mhprefab"))}
+    if not prefabs:
+        raise ux.UxError(f"{folder} 里没有界面")
+    used, unused = pictures(folder)
+    wanted = {**prefabs, **used}
+    server = on_server(url, list(wanted))
+
+    def plain(data, name):
+        return data.replace(b"\r\n", b"\n") if name.endswith(".mhprefab") else data
+
+    problems = [f"{n}：没同步过去" if server[n] is None else f"{n}：和工程里的不一样" for n, p in wanted.items()
+                if server[n] is None or plain(server[n], n) != plain(p.read_bytes(), n)]
+    todo, newer = changes(folder)
+    notes = [f"本地工程不是最新，“不一样”可能是这个原因，svn update 工程目录后重查：{'、'.join(newer)}"] if newer else []
+    notes += [f"工程里还有 {len(todo)} 个文件没提交：{'、'.join(todo)}"] if todo else []
+    if unused:
+        notes.append(f"工程自带但界面没引用的图，没查有没有同步；代码要用的自己写进 custom_sync_tcps：{'、'.join(unused)}")
+    if any(n.endswith(".tcp：没同步过去") for n in problems):
+        notes.append("缺图：prepare --apply 会把它们写进 custom_sync_tcps 并要求再同步一次，提交后等同步完重查")
+    return {"ok": not problems, "prefabs": len(prefabs), "pictures": len(wanted) - len(prefabs), "problems": problems, "notes": notes}
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="界面工程提交、关联 SVN 前后的检查")
+    parser.add_argument("action", choices=("prepare", "check"))
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--dir", required=True, help="界面工程目录（*.nxgui）")
+    parser.add_argument("--notify", help="同步结果通知谁（公司邮箱）；配置里已有就不改")
+    parser.add_argument("--apply", action="store_true", help="prepare 时把关联配置写进工程；不提交")
+    args = parser.parse_args(argv)
+    try:
+        folder = Path(args.dir).resolve()
+        if folder.suffix != ".nxgui" or not folder.is_dir():
+            raise ux.UxError(f"{folder} 不是界面工程目录")
+        url = test_url(Path(args.root).resolve())
+        who = f"{os.environ.get('COMPUTERNAME', '')}:{os.environ.get('USERNAME', '')}"
+        result = prepare(folder, url, who, args.notify, args.apply) if args.action == "prepare" else check(folder, url)
+    except (ux.UxError, OSError, ValueError, ElementTree.ParseError, subprocess.SubprocessError) as error:
+        result = {"ok": False, "error": str(error)}
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
