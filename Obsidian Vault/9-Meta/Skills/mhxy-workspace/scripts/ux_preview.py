@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """用编辑器自带的预览客户端（游戏自己的界面代码）给一个工程的界面截图，不开编辑器、不保存源文件。流程见 references/ux-prefab.md。
 
-  --dir 工程目录 --out 图片目录 [--only 界面 ...] [--layout 组合.json] [--test _test 目录 ...]
+  --dir 工程目录 --out 图片目录 [--only 界面 ...] [--layout 组合.json] [--test _test 目录 ...] [--against 改之前的工程目录或 BASE]
+
+--against 改界面前后对比：叠在一起的页签各截一张，改之前的也截一遍，看得出差别的地方框在 <out>/对比/ 里。换图、拆底图后必做，
+漏掉的底框只看默认页看不出来。BASE 是 SVN 里没改之前的版本；旧图已经从工程里删掉的，用 --test 指到还有图的目录。
 
 组合.json 写代码才会挂上去的子界面、要切的状态：{"图名": {"ui": "界面", "mount": [{"ui": "子界面", "to": "挂到哪个控件，空是根", "x": 0, "y": 0}],
 "hide": ["控件名.子控件名"], "show": [], "items": 2}}，控件名带类型前缀，同代码里的写法。引用控件（RefPanel）里的子界面会自动加载，不用写。
@@ -23,6 +26,7 @@ import types
 EDITOR = Path(os.environ.get("MHXY_NXGUI_EDITOR", r"P:\nxgui_editor"))
 CLIENT = Path(os.environ.get("MHXY_PREVIEW_CLIENT", r"P:\mhxy_client"))
 PACK = Path(os.environ.get("MHXY_PENCIL_RES", r"P:\pencil_res")) / "ht_wdf"  # 互通端资源包，客户端自己只有 PC 的
+SEEN, CELL = 16, 6  # 对比：颜色差到多少算看得出来、隔多少像素以内算同一块
 LAUNCH = EDITOR / "packages" / "nxgui_editor" / "launch_uipreview.pyc"
 PLAYER = EDITOR / "packages" / "nxplayer_win32" / "python.exe"
 SETTLE, MOVING, LIMIT, LEFT, TOP = 1.0, 3.0, 12.0, 40, 40  # 至少等几秒、有动画的加载完再等几秒、最多等几秒；界面左上角在图里的位置
@@ -208,6 +212,99 @@ def plan(folder, layout=None, only=(), tests=()):
     return jobs, outside
 
 
+def pages(main, where=""):
+    """位置大小几乎一样、同时只显示一个的面板（页签的内容）：[[控件路径, ...], ...]。"""
+    children = [main[n + "Map"] for n in main.get("ObjList") or [] if isinstance(main.get(n + "Map"), dict)]
+    panels = [c for c in children if c.get("Type") == "Panel" and min(c.get("Width") or 0, c.get("Height") or 0) >= 60]
+
+    def near(a, b):
+        return all(abs((a.get(k) or 0) - (b.get(k) or 0)) <= 4 for k in ("X", "Y", "Width", "Height"))
+    groups = []
+    for one in panels:
+        group = next((g for g in groups if near(g[0], one)), None)
+        group.append(one) if group else groups.append([one])
+    found = [[f"{where}pal{c['Name']}" for c in g] for g in groups if len(g) > 1]
+    for one in panels:
+        found += pages(one, f"{where}pal{one['Name']}.")
+    return found
+
+
+def each_page(folder, jobs):
+    """有页签的界面，每个页签一张。"""
+    result = []
+    for job in jobs:
+        data = json.loads((Path(folder) / job["file"]).read_text(encoding="utf-8-sig")) if (Path(folder) / job["file"]).is_file() else {}
+        groups = pages(data.get("mhxy_data", {}).get("MainMap", {}))
+        if not groups:
+            result.append(job)
+        for group in groups:
+            result += [{**job, "name": f"{job['name']}@{one}", "show": [*job["show"], one], "hide": [*job["hide"], *(o for o in group if o != one)]} for one in group]
+    return result
+
+
+def before(folder, against, temporary):
+    """改之前的工程。BASE：本地改过的界面取 SVN 里的，其余照现在的。"""
+    if against != "BASE":
+        return Path(against)
+    folder = Path(folder).resolve()
+    old = Path(temporary) / folder.name
+    old.mkdir()
+    for path in folder.glob("*.mhprefab"):
+        one = subprocess.run(["svn", "cat", "-r", "BASE", f"{path}@"], capture_output=True)
+        if one.returncode == 0:  # 没有的是新增的界面
+            (old / path.name).write_bytes(one.stdout)
+    return old
+
+
+def regions(old, new):
+    """两张图里看得出不同的地方：[(左, 上, 右, 下, 像素数)]，挨着的并成一块，大的在前。"""
+    from PIL import ImageChops
+    difference = ImageChops.difference(old.convert("RGB"), new.convert("RGB")).split()
+    mask = ImageChops.lighter(ImageChops.lighter(*difference[:2]), difference[2]).point(lambda v: 255 if v > SEEN else 0)
+    width, _ = mask.size
+    cells = {}
+    for i, v in enumerate(mask.tobytes()):
+        if v:
+            y, x = divmod(i, width)
+            cells.setdefault((x // CELL, y // CELL), []).append((x, y))
+    found = []
+    while cells:
+        todo, points = [next(iter(cells))], []
+        while todo:
+            x, y = todo.pop()
+            if (x, y) in cells:
+                points += cells.pop((x, y))
+                todo += [(x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        found.append((min(xs), min(ys), max(xs) + 1, max(ys) + 1, len(points)))
+    return sorted((f for f in found if f[4] >= 12), key=lambda f: -f[4])
+
+
+def contrast(old, new, titles, out):
+    """改之前（左）和现在（右）拼成一张，差别框出来；位置按界面左上角算。"""
+    from PIL import Image, ImageDraw
+    out, result = Path(out), {}
+    out.mkdir(parents=True, exist_ok=True)
+    for title in titles:
+        files = [Path(d) / f"{title}.png" for d in (old, new)]
+        (out / f"{title}.png").unlink(missing_ok=True)
+        if not all(f.is_file() for f in files):
+            continue
+        a, b = (Image.open(f).convert("RGB") for f in files)
+        if not (found := regions(a, b)):
+            continue
+        sheet = Image.new("RGB", (a.width + b.width, max(a.height, b.height)))
+        sheet.paste(a, (0, 0))
+        sheet.paste(b, (a.width, 0))
+        draw = ImageDraw.Draw(sheet)
+        for x, y, right, bottom, _ in found:
+            for shift in (0, a.width):
+                draw.rectangle((x + shift - 2, y - 2, right + shift + 1, bottom + 1), outline=(255, 0, 0))
+        sheet.save(out / f"{title}.png")
+        result[title] = [{"at": [x - LEFT, y - TOP, r - x, d - y], "pixels": n} for x, y, r, d, n in found[:12]]
+    return result
+
+
 def shots(folder, out, jobs, tests=(), seconds=300, outside=None):
     folder, out = Path(folder).resolve(), Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -264,6 +361,7 @@ def main(argv=None):
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--layout")
     parser.add_argument("--test", nargs="*", default=[], help="另外要读的 _test 目录，排在工程自己的后面")
+    parser.add_argument("--against", help="改之前的工程目录，或 BASE（SVN 里的版本）：每个页签前后各截一张，标出差别")
     parser.add_argument("--seconds", type=int, default=300)
     args = parser.parse_args(argv)
     try:
@@ -274,7 +372,25 @@ def main(argv=None):
         jobs, outside = plan(args.dir, layout, args.only, args.test)
         if not jobs:
             raise ValueError("工程里没有界面")
-        report = shots(args.dir, args.out, jobs, args.test + ([str(PACK)] if PACK.is_dir() else []), args.seconds, outside)
+        tests = args.test + ([str(PACK)] if PACK.is_dir() else [])
+        if not args.against:
+            report = shots(args.dir, args.out, jobs, tests, args.seconds, outside)
+        else:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+                old = before(args.dir, args.against, temporary)
+                if not old.is_dir():
+                    raise ValueError(f"找不到 {old}")
+                jobs = each_page(args.dir, jobs)
+                past = each_page(old, [j for j in plan(old, layout, (), args.test)[0] if not args.only or j["name"] in args.only])
+                own = Path(args.dir) / ("_test_ht" if Path(args.dir).name.startswith("M") else "_test_pc")
+                report = shots(args.dir, args.out, jobs, tests, args.seconds, outside)
+                earlier = shots(old, Path(args.out) / "改之前", past, [str(own), *tests], args.seconds, outside) if past else {"shots": {}, "error": None}
+                titles = [j["name"] for j in jobs]
+                report["changed"] = contrast(Path(args.out) / "改之前", args.out, titles, Path(args.out) / "对比")
+                report["only_one_side"] = sorted({*titles} ^ {j["name"] for j in past})
+                report["before_problems"] = {n: earlier["shots"][n] for n in earlier.get("problems", [])}
+                if earlier["error"] or report["before_problems"]:
+                    report.update(ok=False, error=report["error"] or earlier["error"])
         report["shots"] = {n: report["shots"][n] for n in report["problems"]}
     except (OSError, ValueError, KeyError) as error:
         report = {"ok": False, "error": str(error)}

@@ -220,6 +220,46 @@ def linshi_split(folder, files, root):
 
 # ---------- check ----------
 
+def loaders(root):
+    """{界面文件名: 加载它的界面代码}。互通端和 PC 共用代码，代码里写的是 PC 的名字。"""
+    found = {}
+    for path in sorted((Path(root) / "westworld/ui_msg").rglob("*.py")):
+        text = path.read_bytes()
+        if b".mhprefab" in text:
+            text = text.decode("utf-8", "replace")
+            for name in set(re.findall(r"[\w.-]+\.mhprefab", text)):
+                found.setdefault(name, []).append(text)
+    return found
+
+
+def measured(nodes, codes):
+    """代码会取大小、宽高却是 0 的控件：按大小算位置的都会错。随父节点铺满的不算。"""
+    found = []
+    for where, _, _, control in nodes:
+        low, high = control.get("AnchorMin") or [0, 0], control.get("AnchorMax") or [0, 0]
+        zero = [word for word, key, i in (("宽", "Width", 0), ("高", "Height", 1)) if not control.get(key) and low[i] == high[i]]
+        if where and zero and any(re.search(rf"\.[a-z]+{re.escape(str(control.get('Name')))}\.get_(size|width|height)\(", c) for c in codes):
+            found.append(f"{where} 的{'、'.join(zero)}是 0，但代码要取它的大小；填回原来的大小，图片控件还要有图")
+    return found
+
+
+def lone_grids(nodes, table):
+    """勾了单独九宫（GridLocal）的图：换图后常留着旧图的值。返回 (清零的, 和总表不同的)。"""
+    wrong, noted = [], []
+    for where, _, components, _ in nodes:
+        for one in components:
+            own, name = one.get("GridOffset"), re.sub(r"^wzife(_ht)?/|\.tcp$", "", str(one.get("Filename") or "")).lower()
+            shared = (table.get(name) or [0])[:4]
+            if not one.get("GridLocal") or not own or not one.get("Flag") or not any(shared):
+                continue
+            own = [own.get(k, 0) for k in ("left", "right", "top", "bottom")]
+            if not any(own):
+                wrong.append(f"{where} 勾了单独九宫，值却全是 0，图不会按九宫拉伸；取消单独九宫，用总表的 {list(shared)}")
+            elif own != list(shared):
+                noted.append(f"{where} 的单独九宫 {own} 和总表 {list(shared)} 不同；换过图的多半是旧图留下的，不是有意改的就取消")
+    return wrong, noted
+
+
 def picture(name, page, folder, root):
     """资源文件头里的 (宽, 高, 中心点 x, y)；依次找工程本地、项目的 _test、整包资源，找不到返回 None。"""
     pack = "wzife_ht" if page == "HT" else "wzife"
@@ -299,8 +339,8 @@ def crowded(main):
 
 
 def check(folder, only=(), pc=None, root=None):
-    folder, problems, lost = Path(folder), [], []
-    tables = {}
+    folder, problems, lost, extra = Path(folder), [], [], []
+    tables, codes = {}, loaders(root) if root else {}
     files = sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only)
     if not files:
         raise ux.UxError(f"{folder} 里没有要查的 prefab")
@@ -338,6 +378,10 @@ def check(folder, only=(), pc=None, root=None):
             found, missing = misfits(data["mhxy_data"]["MainMap"], page, folder, Path(root), tables[page])
             wrong += found
             lost += missing
+            wrong += measured(nodes, codes.get(re.sub("^M(?=\\d)", "", path.name), []))
+            found, noted = lone_grids(nodes, tables[page])
+            wrong += found
+            extra += [f"{path.name}：{n}" for n in noted]
         if pc:
             stem = re.sub("^M", "", path.stem)
             other = Path(pc) / f"{stem}.mhprefab"
@@ -354,7 +398,7 @@ def check(folder, only=(), pc=None, root=None):
     notes = [f"找不到图，没查尺寸：{n}" for n in dict.fromkeys(lost)] if root else ["没查图片尺寸：要加 --root <项目>"]
     wrong, noted = linshi_split(folder, files, root)
     problems += wrong
-    notes += noted
+    notes += noted + extra
     return {"ok": not problems, "files": len(files), "problems": problems, "notes": notes}
 
 

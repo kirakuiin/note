@@ -65,3 +65,35 @@ def test_shots_report_crash(folder, tmp_path, monkeypatch):
     monkeypatch.setattr(v, "__file__", str(fake))
     report = v.shots(folder, tmp_path / "out", v.plan(folder)[0], seconds=30)
     assert not report["ok"] and "没有跑完" in report["error"]
+
+
+def tabbed(tmp_path, name, second=None):
+    folder = tmp_path / name / "2030shop.nxgui"
+    folder.mkdir(parents=True)
+    page = {"Type": "Panel", "X": 10, "Y": 40, "Width": 200, "Height": 100}
+    main = {"ObjList": ["PanelA", "PanelB", "PanelTiny"], "PanelAMap": {**page, "Name": "A"}, "PanelBMap": {**page, "Name": "B", **(second or {})},
+            "PanelTinyMap": {**page, "Name": "Tiny", "Width": 20}}
+    (folder / "2030shop_Dialog_Main_UI.mhprefab").write_text(json.dumps({"mhxy_data": {"MainMap": main}}), encoding="utf-8")
+    return folder
+
+
+def test_each_tab_gets_its_own_picture(tmp_path):
+    folder = tabbed(tmp_path, "new")
+    jobs = v.each_page(folder, v.plan(folder)[0])
+    assert [(j["name"], j["show"], j["hide"]) for j in jobs] == [("Dialog_Main@palA", ["palA"], ["palB"]), ("Dialog_Main@palB", ["palB"], ["palA"])]
+    side = tabbed(tmp_path, "side", {"X": 300})  # 并排的面板不是页签
+    assert [j["name"] for j in v.each_page(side, v.plan(side)[0])] == ["Dialog_Main"]
+
+
+def test_contrast_marks_what_disappeared(tmp_path):
+    image, draw = pytest.importorskip("PIL.Image"), pytest.importorskip("PIL.ImageDraw")
+    for name, boxes in (("old", [(60, 60, 90, 80), (200, 100, 230, 120)]), ("new", [(60, 60, 90, 80)])):
+        (tmp_path / name).mkdir()
+        one = image.new("RGB", (400, 200), (20, 20, 20))
+        for box in boxes:
+            draw.Draw(one).rectangle(box, fill=(200, 200, 200))
+        one.save(tmp_path / name / "x.png")
+        image.new("RGB", (9, 9)).save(tmp_path / name / "same.png")
+    found = v.contrast(tmp_path / "old", tmp_path / "new", ["x", "same", "none"], tmp_path / "out")
+    assert found == {"x": [{"at": [200 - v.LEFT, 100 - v.TOP, 31, 21], "pixels": 31 * 21}]}
+    assert (tmp_path / "out/x.png").is_file() and not (tmp_path / "out/same.png").exists()

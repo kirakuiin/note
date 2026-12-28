@@ -3,7 +3,7 @@
 
 正式工程不能带 linshi 的图：先找现成的正式图换掉，没有的请 GUI 出图，路径以 GUI 提交的为准；GUI 提交到 linshi 的，请他们改路径。
 
-  list     --dir <工程> [...]            哪些界面、哪些控件用了临时图。只读，几秒
+  list     --dir <工程> [...]            哪些界面、哪些控件用了临时图，工程里还留着哪些临时图文件（换完要删）。只读，几秒
   match    --dir <工程> [--other <另一端工程>] [--search]
            给每张临时图找正式图：另一端同名控件用的图、通用目录和两端工程用过的目录里的图（按九宫拉到同样大小逐像素比）；
            --search 再查按图找资源的库（慢，要几分钟，放后台；会漏掉要靠九宫拉伸的底图，所以不能只靠它）。
@@ -51,8 +51,17 @@ def registered(root):
     return list(found)
 
 
+def leftovers(folder, keep=()):
+    """工程里的临时图文件；png2tcp 是编辑器在本机转图用的，不进 SVN，不算。"""
+    folder = Path(folder)
+    names = {re.sub(r"^wzife/|\.\w+$", "", n) for n in keep}
+    return sorted(p.relative_to(folder).as_posix() for top in folder.iterdir() if top.is_dir() and top.name not in ("png2tcp", ".svn")
+                  for d in [top, *top.rglob("*")] if d.is_dir() and d.name.lower() == "linshi"
+                  for p in d.rglob("*") if p.is_file() and re.sub(r"^.*?wzife(_ht)?/|\.\w+$", "", p.relative_to(folder).as_posix()) not in names)
+
+
 def gate(root, folders=()):
-    """提测前：登记过的界面工程和项目 _test 里的同名界面都不能有临时图，只放行 keep。返回 (问题, 说明)。"""
+    """提测前：登记过的界面工程和项目 _test 里的同名界面都不能有临时图，工程里也不能留着临时图文件，只放行 keep。返回 (问题, 说明)。"""
     root = Path(root).resolve()
     folders = list(dict.fromkeys([*map(Path, folders), *registered(root)]))
     if not folders:
@@ -67,6 +76,8 @@ def gate(root, folders=()):
             for place, one in (("工程", path), ("_test", copies / path.name)):
                 if one.is_file():
                     problems += [f"{place} {path.name}：{name}（{'、'.join(where)}）" for name, where in prefab.linshi(prefab.load(one)[0]).items() if name not in keep]
+        if files := leftovers(folder, keep):
+            problems.append(f"{folder.name} 里还留着 {len(files)} 个临时图文件，如 {files[0]}；确认没有别处在用，连 _test 里的一起删")
     return problems, []
 
 
@@ -360,7 +371,8 @@ def main(argv=None):
                 raise ux.UxError(f"没有这个目录：{folder}")
         if args.action == "list":
             found = {Path(d).name: usages(d) for d in args.dir}
-            result = {"ok": not any(found.values()), "found": found}
+            files = {Path(d).name: leftovers(d) for d in args.dir}
+            result = {"ok": not any(found.values()) and not any(files.values()), "found": found, "files": files}
         else:
             root, _, _ = workspace.paths(args.root, args.global_config)
             workspace.require_initialized(root)

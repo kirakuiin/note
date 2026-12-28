@@ -35,6 +35,9 @@ MAX_BYTES = 300 << 20
 MOCKUP = re.compile(r"^(DesignInstance|设计底图|Component )")
 SAME_AS_PC = re.compile(r"与\s*pc[^，。]{0,6}(一致|相同)", re.I)
 SOURCE = re.compile(r"复用|微调|参考|沿用|对比现有")
+REUSED = re.compile(r"(?<![不非])复用")
+WINDOW = re.compile(r"界面|弹窗|窗口|面板|工程")  # “复用现有炼妖流程”只说逻辑，不是拷贝界面
+COPY, ADAPT, SAME, BUILD = "拷贝现有界面", "照现有界面改", "看 PC 的判定", "自己拼"
 
 
 class UxError(Exception):
@@ -290,7 +293,8 @@ def flat(text):
     return re.sub(r"\s*\n\s*", " / ", text).replace("|", "\\|")
 
 
-def needs_source(board):
+def labelled(board):
+    """标签写了复用。标签只作参考，从哪里起步看 start。"""
     return any("复用" in s["engineering"] or "复用" in s["visual"] for s in board["screens"])
 
 
@@ -298,18 +302,28 @@ def sources(board):
     return [t for t in lines(board) if SOURCE.search(t)]
 
 
+def start(board):
+    """从哪里起步，只看说明文字：写了复用哪个界面才直接拷贝工程；工程、视觉标签不作准。"""
+    found = sources(board)
+    if any(REUSED.search(t) and WINDOW.search(t) for t in found):
+        return COPY
+    if any(WINDOW.search(t) or "对比现有" in t for t in found):
+        return ADAPT
+    return SAME if any(SAME_AS_PC.search(t) for t in lines(board)) else BUILD
+
+
 def render(data, key, pages, warnings, diff, only_pc):
     out = [f"# {data.get('name', key)}", "",
            "由 `ux_split.py` 生成，重跑会覆盖；结论写到别的文件。",
            f"稿子版本 {data.get('version', '?')}，修改时间 {data.get('lastModified', '?')}。", "",
-           "## 界面清单", "", "| 页面 | 界面 | 工程 | 视觉 | 稿子写明的复用来源 |", "| --- | --- | --- | --- | --- |"]
+           "## 界面清单", "", "| 页面 | 界面 | 起步方式 | 说明里提到的现有界面 | 工程标签 | 视觉标签 |", "| --- | --- | --- | --- | --- | --- |"]
     for page, boards in pages.items():
         for board in boards:
             link = f"https://www.figma.com/design/{key}/?node-id={board['id'].replace(':', '-')}"
             unique = lambda field: "/".join(dict.fromkeys(s[field] for s in board["screens"]))
             title = "<br>".join(flat(s["title"]) for s in board["screens"])
-            source = "<br>".join(map(flat, sources(board))) or ("**没写，要问**" if needs_source(board) else "-")
-            out.append(f"| {page} | [{title}]({link}) | {unique('engineering')} | {unique('visual')} | {source} |")
+            source = "<br>".join(map(flat, sources(board))) or ("-（标签写了复用，说明没写）" if labelled(board) else "-")
+            out.append(f"| {page} | [{title}]({link}) | {start(board)} | {source} | {unique('engineering')} | {unique('visual')} |")
     pictured = [f"- {page}：{names(b)}，{len(b['pictures'])} 张" for page, bs in pages.items() for b in bs if b["pictures"]]
     if pictured:
         out += ["", "## 要看图的画板", "", "说明区有贴图，里面可能有规则表或提示文字，脚本读不出来：", ""] + pictured
@@ -375,8 +389,8 @@ def run(root_arg, global_arg, link, refresh=False):
     return {"name": data.get("name"), "last_modified": data.get("lastModified"), "requested_figma": fetched,
             "report": str(report), "data": str(raw), "link_points_to": focus,
             "boards": {name: len(boards) for name, boards in pages.items()},
-            "missing_source": [f"{name}：{names(b)}" for name, bs in pages.items() for b in bs
-                               if needs_source(b) and not sources(b)],
+            "start": {f"{name}：{names(b)}": start(b) for name, bs in pages.items() for b in bs},
+            "label_only": [f"{name}：{names(b)}" for name, bs in pages.items() for b in bs if labelled(b) and not sources(b)],
             "look_at_pictures": [f"{name}：{names(b)}" for name, bs in pages.items() for b in bs if b["pictures"]],
             "to_judge": sum(len(d.get("inherited", [])) for d in diff), "warnings": warnings}
 

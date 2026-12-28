@@ -135,9 +135,9 @@ def test_run_requests_once_then_uses_cache(project, monkeypatch, capsys):
     assert u.main(args) == 0
     first = json.loads(capsys.readouterr().out)
     assert first["requested_figma"] and first["boards"] == {"PC": 1, "HT": 1}
-    assert first["missing_source"] == ["PC：商店", "HT：商店"]
+    assert first["label_only"] == ["PC：商店", "HT：商店"] and first["start"] == {"PC：商店": "自己拼", "HT：商店": "自己拼"}
     report = Path(first["report"]).read_text(encoding="utf-8")
-    assert "没写，要问" in report and "点击\\|购买" in report and "初稿文字" not in report
+    assert "标签写了复用，说明没写" in report and "点击\\|购买" in report and "初稿文字" not in report
     assert u.main(args) == 0 and not json.loads(capsys.readouterr().out)["requested_figma"]
     assert len(calls) == 1
     assert u.main(args + ["--refresh"]) == 0 and len(calls) == 2
@@ -155,3 +155,17 @@ def test_failed_refresh_keeps_cache_and_hides_token(project, monkeypatch, capsys
     assert u.main(["--root", str(root), "--global-config", str(config), "--link", LINK, "--refresh"]) == 1
     out = capsys.readouterr().out
     assert "429" in out and "secret-token" not in out and cached.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("label", ["复用", "新增"])
+@pytest.mark.parametrize("words, expected", [
+    (["复用现有背包界面，标题改为【商店】"], u.COPY),
+    (["根据现有背包界面微调，隐藏部分控件"], u.ADAPT),
+    (["对比现有商店差异如下："], u.ADAPT),
+    (["右键放入材料（复用现有流程）"], u.BUILD),
+    (["不复用背包界面，参考它的界面布局"], u.ADAPT),
+    (["交互与PC保持一致"], u.SAME),
+    (["点击后弹确认"], u.BUILD)])
+def test_start_follows_the_description_not_the_labels(label, words, expected):
+    board = {"screens": [{"title": "商店", "engineering": label, "visual": "复用拼接"}], "sections": [{"title": "", "lines": words}]}
+    assert u.start(board) == expected

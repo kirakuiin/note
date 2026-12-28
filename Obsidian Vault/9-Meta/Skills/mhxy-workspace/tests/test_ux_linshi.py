@@ -148,3 +148,41 @@ def test_suggests_control_size_when_picture_cannot_stretch():
     assert l.resized([bar], [formal], (1, 1, 0, 0)) == [60, 12]
     assert l.resized([bar], [image.new("RGBA", (26, 12), (30, 30, 30, 255))], (1, 1, 0, 0)) is None
     assert l.resized([bar], [image.new("RGBA", (26, 30), (150, 250, 140, 255))], (1, 1, 0, 0)) is None
+
+
+def test_left_over_files_block_testing_until_deleted(work):
+    root, folder = work
+    write(folder / "1x_Dialog_A_UI.mhprefab", NEW)
+    for one in ("_test_pc/wzife/linshi/a/plate.tcp", "png2tcp/wzife/linshi/a/plate.png", "_test_pc/wzife/a/linshi.tcp"):
+        (folder / one).parent.mkdir(parents=True, exist_ok=True)
+        (folder / one).write_bytes(b"x")
+    assert l.leftovers(folder) == ["_test_pc/wzife/linshi/a/plate.tcp"]  # png2tcp 只在本机
+    assert "1 个临时图文件" in l.gate(root, [folder])[0][0]
+    note(root, keep={OLD: "小王"})
+    assert l.gate(root, [folder])[0] == []
+
+
+def test_check_finds_zero_size_controls_that_code_measures(work):
+    root, folder = work
+    file = write(folder / "1x_Dialog_A_UI.mhprefab", NEW)
+    code = root / "westworld/ui_msg/a_msg.py"
+    code.parent.mkdir(parents=True)
+    code.write_text('UiFileName = "1x_Dialog_A_UI.mhprefab"\nw, h = self.imgPlate.get_size()\n', encoding="utf-8")
+
+    def problems(**values):
+        data = json.loads(file.read_text(encoding="utf-8"))
+        data["mhxy_data"]["MainMap"]["ImagePlateMap"].update(values)
+        file.write_text(json.dumps(data), encoding="utf-8")
+        return [t for t in p.check(folder, root=root)["problems"] if "要取它的大小" in t]
+    assert not problems()
+    assert len(problems(Width=0, Height=0)) == 1
+    assert not problems(AnchorMin=[0.0, 0.0], AnchorMax=[1.0, 1.0])  # 随父节点铺满
+
+
+def test_lone_grid_left_from_old_picture():
+    def look(grid, **values):
+        one = {"GridLocal": 1, "Flag": 3, "Filename": "wzife/common/plate.tcp", "GridOffset": dict(zip(("left", "right", "top", "bottom"), grid)), **values}
+        return [len(x) for x in p.lone_grids([("/ImagePlate", {}, [one], {})], {"common/plate": [5, 6, 7, 8]})]
+    assert look((0, 0, 0, 0)) == [1, 0]
+    assert look((1, 1, 1, 1)) == [0, 1]
+    assert look((5, 6, 7, 8)) == look((0, 0, 0, 0), GridLocal=0) == look((0, 0, 0, 0), Flag=0) == [0, 0]
