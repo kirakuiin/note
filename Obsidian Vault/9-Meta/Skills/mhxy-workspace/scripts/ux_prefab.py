@@ -7,7 +7,7 @@
   pictures  取图：--art 按美术给的 SVN 地址只更新那一个目录；--frame 列出稿子窗口用到的图对应哪个资源，工程里没有的导出稿子原图。
   check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --root 时再查图片尺寸，给 --pc 时再查互通端缺了哪些控件。
 
-prefab 正在编辑器里打开时不能从外面写，先切到别的文件。退出码：0 成功；1 失败或检查有问题。
+改已有 prefab 用 ux_editor.save() 写，编辑器里开着的会跟着重新载入。退出码：0 成功；1 失败或检查有问题。
 """
 import argparse
 from collections import Counter
@@ -185,6 +185,8 @@ def misfits(main, page, folder, root, table):
             if name and c.get("Type") in ("Button", "Animate") and not image:
                 lost.append(name)
             if image and c["Type"] == "Button":
+                if any(abs(s - 1) > 0.01 for s in c.get("LocalScale") or ()):
+                    wrong.append(f"{here} 设了缩放：按钮不认缩放，总按原图画；要小一号得换图")
                 key = re.sub(r"\.tcp$", "", name.lower())
                 grid = table.get(key) or table.get(re.sub("^vstyle/", "", key)) or (0, 0, 0, 0)
                 box = c.get("Width") or 0, c.get("Height") or 0
@@ -199,6 +201,35 @@ def misfits(main, page, folder, root, table):
             visit(c, here + "/", a, b, u, v, buttons)
     visit(main, "", 0, 0, 1, 1, [])
     return wrong, lost
+
+
+def crowded(main):
+    """显示着的文字互相压住三成以上，或超出窗口。字宽按字号估：汉字一格，其他半格。"""
+    texts, wrong = [], []
+
+    def visit(parent, where, x, y):
+        for name in parent.get("ObjList") or []:
+            c = parent[name + "Map"]
+            if c.get("Hided"):
+                continue
+            left, top = x + (c.get("X") or 0), y + (c.get("Y") or 0)
+            text = re.sub(r"#c[0-9a-fA-F]{6}|#S\d+|#[A-Za-z]", "", str(c.get("Text") or "")).strip()
+            size = int((re.findall(r"\d+", str(c.get("Font"))) or [16])[-1])
+            if c.get("Type") == "RichLabel" and text and c.get("Width"):
+                length = max(sum(size if ord(ch) > 255 else size / 2 for ch in line) for line in re.split(r"#r|\n", text))
+                width = min(length, c["Width"])
+                shift = {1: (c["Width"] - width) / 2, 2: c["Width"] - width}.get(c.get("Align"), 0)
+                texts.append((where + name, text, left + shift, top, width, size * -(-length // c["Width"])))
+            visit(c, where + name + "/", left, top)
+    visit(main, "", 0, 0)
+    for i, (one, text, x, y, w, h) in enumerate(texts):
+        for two, other, a, b, u, v in texts[i + 1:]:
+            both = max(0, min(x + w, a + u) - max(x, a)) * max(0, min(y + h, b + v) - max(y, b))
+            if text != other and both > 0.3 * min(w * h, u * v):  # 同一句叠两层是描边、阴影效果
+                wrong.append(f"文字压在一起：{one}“{text[:12]}”和 {two}“{other[:12]}”；不会同时显示的把其中一个设为隐藏")
+        if main.get("Type") == "Dialog" and (x < -3 or y < -3 or x + w > main["Width"] + 3 or y + h > main["Height"] + 3):
+            wrong.append(f"文字超出窗口：{one}“{text[:12]}”")
+    return wrong
 
 
 def check(folder, only=(), pc=None, code=(), root=None):
@@ -232,6 +263,7 @@ def check(folder, only=(), pc=None, code=(), root=None):
                 wrong.append(f"{where} 是临时文本，游戏里会发淡并提示有待确认文案；改成正式文本（TextStyle 2）或程序文本（1）")
             if data["mhxy_data"].get("ResourceMode") == "HT" and "宋体" in str(control.get("Font")):
                 wrong.append(f"{where} 用的是{control['Font']}，互通端界面用华康圆体")
+        wrong += crowded(data["mhxy_data"]["MainMap"])
         if root:
             page = "HT" if data["mhxy_data"].get("ResourceMode") == "HT" else "PC"
             if page not in tables:

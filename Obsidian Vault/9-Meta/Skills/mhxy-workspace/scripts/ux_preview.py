@@ -30,6 +30,15 @@ SETTLE, MOVING, LIMIT, LEFT, TOP = 1.0, 3.0, 12.0, 40, 40  # 至少等几秒、�
 
 # ---------- 预览客户端里运行 ----------
 
+def images(data):
+    for name in data.get("ObjList") or []:
+        child = data[name + "Map"]
+        yield from images(child)
+        for value in child.values():  # 进度条、道具格、列表的图不在 Filename 里
+            if isinstance(value, str) and value.endswith(".tcp"):
+                yield value.replace("\\", "/")
+
+
 def inside(task):
     """顶替客户端自带的 screenshot_helper：它拍完一张就停，也不等图片加载。"""
     module, state = types.ModuleType("screenshot_helper"), {"shots": {}, "done": False}
@@ -83,14 +92,6 @@ def inside(task):
                     child.set_rate(500)  # 不设就是空的，看不出填充图对不对
                 elif name.startswith("pal"):
                     fill(child, count)
-
-        def images(data):
-            for name in data.get("ObjList") or []:
-                child = data[name + "Map"]
-                yield from images(child)
-                for value in child.values():  # 进度条、道具格、列表的图不在 Filename 里
-                    if isinstance(value, str) and value.endswith(".tcp"):
-                        yield value.replace("\\", "/")
 
         jobs, keep, original = iter(task["jobs"]), [], log.error
 

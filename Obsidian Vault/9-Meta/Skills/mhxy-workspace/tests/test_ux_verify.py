@@ -1,0 +1,115 @@
+"""ux_verify：三步结果的汇总；以及样式比对里拼窗口、规则、整体偏移这几处。"""
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import pytest
+import ux_prefab as p
+import ux_split as ux
+import ux_style as s
+import ux_verify as v
+from test_ux_split import LINK, node, project  # noqa: F401
+from test_ux_style import box, color, control, picture, setup, words  # noqa: F401
+
+
+def test_summary_separates_known_gaps():
+    checked = {"problems": [], "files": 2, "notes": []}
+    shot = {"errors": [], "missing": ["a.tcp", "b.tcp"], "waiting": False}
+    styled = {"open": 0, "report": "r", "warnings": []}
+    report = v.summary(checked, {"shots": {"Shop": shot}}, styled, {"a.tcp": "等美术"})
+    assert report["problems"] == ["Shop 缺图：b.tcp"] and report["known"] == {"a.tcp": "等美术"} and not report["ok"]
+    assert v.summary(checked, {"shots": {"Shop": {**shot, "missing": ["a.tcp"]}}}, styled, {"a.tcp": "等美术"})["ok"]
+    assert not v.summary(checked, {"error": "没开", "shots": {}}, styled, {})["ok"]
+    assert "3 条" in v.summary(checked, {"shots": {}}, {**styled, "open": 3}, {})["problems"][0]
+
+
+def test_crowded_text():
+    def label(name, x, y, text, **extra):
+        return control("RichLabel", name, x, y, 80, 16, Text=text, Font="华康圆体16", **extra)
+
+    def look(*children):
+        return p.crowded(control("Dialog", "Main", 0, 0, 200, 100, children=list(children)))
+    assert look(label("A", 10, 10, "气血"), label("B", 10, 40, "魔法")) == []
+    assert "压在一起" in look(label("A", 10, 10, "气血"), label("B", 14, 12, "魔法"))[0]
+    assert look(label("A", 10, 10, "气血"), label("B", 14, 12, "魔法", Hided=1)) == []
+    assert look(label("A", 10, 10, "气血"), label("B", 11, 11, "气血")) == []  # 描边
+    assert look(label("A", 10, 10, "气血"), label("B", 50, 10, "魔法")) == []  # 控件相交但字没碰到
+    assert "超出窗口" in look(label("A", 190, 10, "气血"))[0]
+
+
+def test_rules_apply_by_condition_and_report_unused():
+    found = [{"id": "S1", "kind": "资源不同", "name": "Component 12", "draft": "", "actual": "", "where": "A"},
+             {"id": "S2", "kind": "资源不同", "name": "红按钮", "draft": "", "actual": "", "where": "B"}]
+    rules = [{"name": "Component", "result": "不是问题", "note": "代码填"}, {"prefab": "别的", "result": "不是问题", "note": "无"}]
+    decisions, unused = s.settled_by_rules({"rules": rules, "decisions": {}}, [{"prefab": "Shop", "found": found}])
+    assert list(decisions) == ["S1"] and len(unused) == 1 and "别的" in unused[0]
+    with pytest.raises(ux.UxError):
+        s.settled_by_rules({"rules": [{"result": "不是问题", "note": "没写条件"}]}, [])
+    with pytest.raises(ux.UxError):  # 空条件会盖住所有差异
+        s.settled_by_rules({"rules": [{"prefab": "Shop", "name": "", "result": "不是问题", "note": "空条件"}]}, [])
+
+
+def test_scaled_button_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(p, "picture", lambda *a: (51, 51, 0, 0))
+    main = control("Panel", "Main", 0, 0, 99, 99, children=[control("Button", "Close", 0, 0, 51, 51, Filename="a.tcp", LocalScale=[0.7, 0.7])])
+    assert "缩放" in p.misfits(main, "HT", tmp_path, tmp_path, {})[0][0]
+
+
+def test_window_frame_including_close_button_is_shifted():
+    window = box(node("FRAME", "弹窗"), 0, 0, 312, 212)
+    texts = [{"kind": "text", "text": t, "rect": (20, 30 + 30 * i, 30, 14), "names": []} for i, t in enumerate(["气血", "魔法", "攻击", "防御"])]
+    controls = [{"path": t["text"], "type": "RichLabel", "hidden": False, "labels": [(t["text"], None)], "images": [], "pitches": [],
+                 "rect": (20, t["rect"][1] - 12, 30, 14)} for t in texts]
+    moved, draft = s.settle(window, texts, controls, (312, 200))
+    assert draft[0]["rect"][1] == 18 and moved["absoluteBoundingBox"]["height"] == 200
+    same, untouched = s.settle(window, texts[:3], controls[:3], (312, 200))  # 证据不够不动
+    assert untouched[0]["rect"][1] == 30 and same is window
+
+
+def test_missing_progress_picture_is_collected():
+    bar = control("Progress", "Exp", 0, 0, 9, 9, FrontImg="a\\bar.tcp")
+    main = control("Panel", "Main", 0, 0, 9, 9, children=[bar, control("Image", "Bg", 0, 0, 9, 9, Filename="b.tcp")])
+    assert list(v.ux_preview.images(main)) == ["a/bar.tcp", "b.tcp"]
+
+
+def test_layout_name_and_hide_show(setup, tmp_path, capsys):  # noqa: F811
+    controls, pairs, decisions, run, folder, window = setup
+    ui = tmp_path / "2026shop.nxgui"
+    ui.mkdir()
+
+    def write(name, *children, **extra):
+        main = control("Panel", "Main", 0, 0, 300, 200, children=list(children))
+        (ui / f"2026shop_{name}_UI.mhprefab").write_text(json.dumps({"mhxy_data": {"MainMap": main}}, ensure_ascii=False), encoding="utf-8")
+    write("Dialog_Shop", controls["button"], controls["list"])
+    write("Panel_Info", {**controls["note"], "Y": 10}, {**controls["level"], "Y": 10})
+    run()
+    capsys.readouterr()
+    layout = {"商店": {"ui": "Dialog_Shop", "mount": [{"ui": "Panel_Info", "x": 0, "y": 10}]}}
+    (folder / "组合-PC.json").write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
+    (folder / "样式-PC.json").write_text(json.dumps({"dir": str(ui), "pairs": [{"board": pairs[0]["board"], "ui": "商店"}]}, ensure_ascii=False), encoding="utf-8")
+    values = {n: c.cell_contents for n, c in zip(run.__code__.co_freevars, run.__closure__)}
+    assert s.main(["--root", str(values["root"]), "--global-config", str(values["config"]), "--link", LINK]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["prefabs"]["商店"]["matched"] == result["prefabs"]["商店"]["items"]
+
+
+def test_lists_screens_never_compared(tmp_path):
+    def write(name, *children):
+        main = control("Panel", "Main", 0, 0, 9, 9, children=list(children))
+        (tmp_path / f"2026shop_{name}_UI.mhprefab").write_text(json.dumps({"objects": [], "mhxy_data": {"MainMap": main}}), encoding="utf-8")
+    for name in ("Dialog_A", "Panel_B", "Panel_C"):
+        write(name)
+    layout = {"组合": {"ui": "Dialog_A", "mount": [{"ui": "Panel_B"}]}}
+    assert v.uncompared(tmp_path, {"pairs": [{"board": "1", "ui": "组合"}]}, layout) == ["Panel_C"]
+
+
+def test_missing_highlight_is_reported():
+    def look(value):
+        labels = [s.label({"Type": "RichLabel", "Text": value})]
+        item = {"kind": "text", "text": "先点金柳露", "rect": (0, 0, 80, 16), "colors": ["#FFFFFF", "#50F810"], "size": 16, "names": []}
+        shown = {"path": "Desc", "type": "RichLabel", "hidden": False, "labels": labels, "images": [], "files": [], "pitches": [], "font": None, "rect": (0, 0, 80, 16)}
+        return [f["kind"] for f in s.differences("Tips", {"Width": 80, "Height": 16}, [item], [shown])[0]]
+    assert look("先点金柳露") == ["文字颜色不同"]
+    assert look("先点#c50F810金柳露#n") == []

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 拆稿、需求 | [ux-doc.md](ux-doc.md) | `ux_need.py` |
 | 验收标准 | [ux-accept.md](ux-accept.md)「生成」 | `ux_accept.py build` |
-| 界面 | [ux-prefab.md](ux-prefab.md) | `ux_prefab.py check`、`ux_preview.py`、`ux_style.py` |
+| 界面 | [ux-prefab.md](ux-prefab.md) | `ux_verify.py` |
 | 代码 | [engineering-principles.md](engineering-principles.md)，技能库的 `mh-ui-code-guide` | `code-review.md` |
 | 验收 | ux-accept.md「执行」「样式检查」 | 全部有结论 |
 

@@ -175,7 +175,10 @@ def label(control):
     codes = [c.upper() for c in re.findall(r"#c([0-9a-fA-F]{6})", raw)]
     plain = re.sub(r"#c[0-9a-fA-F]{6}|#S\d+|#[rnbl]", "", raw)  # #l 恢复正文颜色，和 #n 一样不显示
     plain_colors = [control.get("Color")] + ([control.get("ColorCheck")] if control.get("Type") == "GroupButton" else [])
-    return plain.strip(), list(dict.fromkeys("#" + c for c in codes)) or [c for c in map(number_color, plain_colors) if c]
+    base = [c for c in map(number_color, plain_colors) if c]
+    if codes and any(re.sub(r"#[rnbl]", "", part) for part in [re.split("#c", raw)[0], *re.findall(r"#[nl]([^#]+)", raw)]):
+        codes += [c[1:] for c in base or ["#FFFFFF"]]  # 只有几个字单独上色，其余是正文颜色，没写就是白色
+    return plain.strip(), list(dict.fromkeys("#" + c for c in codes)) or base
 
 
 def toggle(root, path, hidden):
@@ -694,6 +697,8 @@ def differences(prefab, root, draft, controls, window_size=None, pictures=None, 
         if item["colors"] and any(texts) and control["type"] != "Dialog" and not any(close_color(a, b) for group in texts for a in item["colors"] for b in group):
             add("文字颜色不同", item, control, "、".join(item["colors"]), "、".join(dict.fromkeys(c for group in texts for c in group)),
                 "、".join(item["colors"]))
+        elif exact and len(item["colors"]) > 1 and all(len(group) < 2 for group in texts):  # 没写颜色的也要报
+            add("文字颜色不同", item, control, "分段上色 " + "、".join(item["colors"]), "整段一个颜色", "分段")
         if item["size"] and control["font"] and abs(int(control["font"][1]) - item["size"]) >= 1:
             add("字号不同", item, control, f"{item['size']:g}", control["font"][1])
         off = near(target, box)
@@ -833,8 +838,8 @@ def settled_by_rules(config, reports):
     decisions, unused = dict(config.get("decisions") or {}), []
     for rule in config.get("rules") or []:
         wanted = {k: v for k, v in rule.items() if k in ("prefab", "kind", "name", "draft", "actual", "where")}
-        if not wanted or rule.get("result") not in DECISIONS or not rule.get("note"):
-            raise ux.UxError(f"rules 每条要写条件、result（{'、'.join(DECISIONS)}）和 note：{rule}")
+        if not wanted or not all(wanted.values()) or rule.get("result") not in DECISIONS or not rule.get("note"):
+            raise ux.UxError(f"rules 每条要写条件（不能留空，空的会盖住所有差异）、result（{'、'.join(DECISIONS)}）和 note：{rule}")
         hits = [f["id"] for r in reports for f in r["found"] if all(v in {**f, "prefab": r["prefab"]}[k] for k, v in wanted.items())]
         for ident in hits:
             decisions.setdefault(ident, {"result": rule["result"], "note": rule["note"]})
@@ -937,7 +942,9 @@ def run(args):
     workspace.atomic_write(report, render(data.get("name", key), page, reports, decisions, warnings).encode("utf-8"))
     return {"report": str(report), "prefabs": {r["prefab"]: {"frame": r["frame"], "items": r["items"], "matched": r["matched"],
             "differences": dict(Counter(f["kind"] for f in r["found"]))} for r in reports},
-            "open": len(ids - set(decisions)), "stale_decisions": sorted(set(config.get("decisions") or {}) - ids), "warnings": warnings}
+            "open": len(ids - set(decisions)),
+            "waiting": [f"{r['prefab']} {f['name'] or f['where']}：{decisions[f['id']]['note']}" for r in reports for f in r["found"]
+                        if decisions.get(f["id"], {}).get("result") == "待确认"], "stale_decisions": sorted(set(config.get("decisions") or {}) - ids), "warnings": warnings}
 
 
 def main(argv=None):
