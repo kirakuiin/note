@@ -232,13 +232,12 @@ def crowded(main):
     return wrong
 
 
-def check(folder, only=(), pc=None, code=(), root=None):
+def check(folder, only=(), pc=None, root=None):
     folder, problems, lost = Path(folder), [], []
     tables = {}
     files = sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only)
     if not files:
         raise ux.UxError(f"{folder} 里没有要查的 prefab")
-    sources = "\n".join(Path(c).read_text(encoding="utf-8", errors="replace") for c in code)
     for path in files:
         data, _ = load(path)
         nodes, wrong = tree(data)
@@ -261,6 +260,8 @@ def check(folder, only=(), pc=None, code=(), root=None):
                 wrong.append(f"{where} 没填文字，游戏里会显示“新按钮”；不要文字就填空")
             if control.get("Type") == "RichLabel" and control.get("TextStyle") == 0:
                 wrong.append(f"{where} 是临时文本，游戏里会发淡并提示有待确认文案；改成正式文本（TextStyle 2）或程序文本（1）")
+            if control.get("RollEnable") and re.search(r"#r|\n", str(control.get("Text"))):
+                wrong.append(f"{where} 是多行文字却勾了滚动（RollEnable），游戏里只显示第一行；关掉滚动")
             if data["mhxy_data"].get("ResourceMode") == "HT" and "宋体" in str(control.get("Font")):
                 wrong.append(f"{where} 用的是{control['Font']}，互通端界面用华康圆体")
         wrong += crowded(data["mhxy_data"]["MainMap"])
@@ -279,7 +280,7 @@ def check(folder, only=(), pc=None, code=(), root=None):
                     return "ScrollPanel" if kind == "ScrollPanelMobile" else kind
                 mine = {(same(c.get("Type")), c.get("Name")) for _, _, _, c in nodes}
                 for kind, name in dict.fromkeys((c.get("Type"), c.get("Name")) for w, _, _, c in tree(load(other)[0])[0] if w):
-                    if kind != "VScrollSingle" and (same(kind), name) not in mine and (not code or re.search(rf"\b[a-z]+{re.escape(str(name))}\b", sources)):
+                    if kind != "VScrollSingle" and (same(kind), name) not in mine:
                         wrong.append(f"缺少 PC 有的控件 {name}（{kind}）")
             else:
                 wrong.append(f"PC 没有对应的 {stem}")
@@ -656,8 +657,7 @@ def main(argv=None):
     three.add_argument("--dir", required=True)
     three.add_argument("--root", help="项目目录：再查按钮的框和图是否一样大、光效盖不盖得满按钮")
     three.add_argument("--only", nargs="*", default=[])
-    three.add_argument("--pc", help="PC 工程目录：查互通端缺了哪些控件")
-    three.add_argument("--code", nargs="*", default=[], help="界面代码文件：只报代码用到的控件")
+    three.add_argument("--pc", help="PC 工程目录：列出互通端比 PC 少的控件；代码用没用到由 ux_code.py 查")
     four = sub.add_parser("pictures", help="取图：更新美术上传的目录，列出稿子窗口用到的图对应哪个资源，没有的导出原图")
     four.add_argument("--art", help="美术给的 SVN 地址（含 pencil_res/），只更新这个目录")
     four.add_argument("--root", default=".")
@@ -675,7 +675,7 @@ def main(argv=None):
         elif args.action == "pictures":
             result = {"ok": True, **fetch(args)}
         else:
-            result = check(args.dir, args.only, args.pc, args.code, args.root)
+            result = check(args.dir, args.only, args.pc, args.root)
     except (ux.UxError, workspace.WorkspaceError, OSError) as error:
         result = {"ok": False, "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=1))

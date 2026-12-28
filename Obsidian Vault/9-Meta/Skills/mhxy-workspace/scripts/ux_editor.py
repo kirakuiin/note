@@ -49,16 +49,21 @@ def write():
         except FileNotFoundError:
             return
 
-def answer(labels, text="", unsaved=()):
+def answer(labels, text="", unsaved=(), discard=()):
     """选哪个按钮：只有一个就点它；否则按顺序选第一个有的；都没有返回 None，直接关窗口。
 
     文件被外部更改时重新打开，否则编辑器留着旧内容，之后一保存就把新内容盖掉；里面有没保存的改动才忽略。
+    discard 是用户同意放弃改动的文件：问要不要保存时选不保存，其他文件一律取消。
     """
     if len(labels) == 1:
         return 0
     if "被外部更改" in text and not any(name in text for name in unsaved):
         for i, label in enumerate(labels):
             if "重新打开" in label:
+                return i
+    if "是否保存" in text and any(name in text for name in discard):
+        for i, label in enumerate(labels):
+            if label.replace("&", "").strip().lower().startswith(("不保存", "放弃", "discard", "don't save", "否", "no")):
                 return i
     for wanted in ("不改", "直接保存", "强制保存", "30分钟后", "否", "no", "取消", "cancel", "忽略", "关闭", "知道了"):
         for i, label in enumerate(labels):
@@ -121,7 +126,7 @@ def guard():
             text = " ".join(t for t in [box.windowTitle()] + [w.text() for w in box.findChildren(QtWidgets.QLabel) if w.isVisible()]
                             + [w.toPlainText() for w in box.findChildren(QtWidgets.QTextEdit) if w.isVisible()] if t)
             buttons = [b for b in box.findChildren(QtWidgets.QPushButton) if b.isVisible() and b.isEnabled() and b.text().strip()]
-            index = answer([b.text() for b in buttons], text, unsaved())
+            index = answer([b.text() for b in buttons], text, [n for n in unsaved() if n not in TASK.get("discard", ())], TASK.get("discard", ()))
             count = seen((id(box), text), text, "关闭窗口［%%s］" %% "、".join(b.text() for b in buttons) if index is None else buttons[index].text())
             # 点击放到下一轮执行：按钮可能再弹一个窗口，不能把定时器自己占住
             if index is not None and count == 1:
@@ -228,13 +233,14 @@ def call(tool, timeout=60, **arguments):
 class Session:
     """一次操作：在编辑器里装上弹窗应答，结束时撤掉并删掉留下的脚本。"""
 
-    def __init__(self, jobs=(), seconds=120):
+    def __init__(self, jobs=(), seconds=120, discard=()):
+        self.discard = list(discard)
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.state, self.jobs, self.seconds, self.copied = Path(self.folder.name) / "state.json", list(jobs), seconds, None
 
     def __enter__(self):
         script = Path(self.folder.name) / "ux_editor_task.py"
-        task = {"state": self.state.as_posix(), "jobs": self.jobs, "seconds": self.seconds + 30}
+        task = {"state": self.state.as_posix(), "jobs": self.jobs, "seconds": self.seconds + 30, "discard": self.discard}
         script.write_text(INSIDE % json.dumps(task), encoding="utf-8")
         try:
             result = json.loads(call("test.run_py", path=script.as_posix()))
@@ -279,10 +285,11 @@ class Session:
         self.folder.cleanup()
 
 
-def save(files, seconds=15):
+def save(files, seconds=15, discard=()):
     """把 {路径: 字节} 写进工程，编辑器里开着的跟着重新载入，返回处理掉的弹窗。
 
-    弹窗出来后编辑器就不响应调用了，所以应答要在写之前装好。编辑器里有没保存改动的文件不写。
+    弹窗出来后编辑器就不响应调用了，所以应答要在写之前装好。编辑器里有没保存改动的文件不写；
+    用户同意放弃的，把文件名写进 discard，只对这几个生效。
     """
     files = {Path(p): data for p, data in files.items()}
 
@@ -297,13 +304,13 @@ def save(files, seconds=15):
         write()  # 编辑器没开
         return []
     opened = [d for d in listed if any(str(d.get("path")).replace("\\", "/").lower().endswith(f"{p.parent.name}/{p.name}".lower()) for p in files)]
-    if busy := [Path(d["path"]).name for d in opened if d.get("is_modified")]:
+    if busy := [Path(d["path"]).name for d in opened if d.get("is_modified") and Path(d["path"]).name not in discard]:
         raise ux.UxError(f"编辑器里有没保存的改动，先保存或放弃：{'、'.join(busy)}")
     if not opened:
         write()
         return []
     before = current()
-    with Session(seconds=seconds) as session:
+    with Session(seconds=seconds, discard=discard) as session:
         write()
         end, state = time.time() + 5, {}
         while time.time() < end:  # 设成自动载入的文件不弹窗

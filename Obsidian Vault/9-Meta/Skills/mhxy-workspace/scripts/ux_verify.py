@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""做完界面后的一次性自查：结构检查、逐个加载截图、和稿子比对，汇总成一份结论。约一分半钟。
+"""做完界面后的一次性自查：结构检查、代码用到的控件、逐个加载截图、和稿子比对，汇总成一份结论。约一分半钟。
 
 读工作区 figma/<稿子>/ 下的 样式-<页>.json（工程目录 dir、对应关系、已有结论）和 组合-<页>.json；截图放 图-<页>/预览。
 样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来。
+HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有。
 退出码：0 没有要处理的；1 有问题，或有一步没跑成。
 """
 import argparse
@@ -14,6 +15,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept  # noqa: E402
+import ux_code  # noqa: E402
 import ux_prefab  # noqa: E402
 import ux_preview  # noqa: E402
 import ux_split as ux  # noqa: E402
@@ -58,6 +60,23 @@ def summary(checked, preview, styled, known, missed=()):
             "notes": checked["notes"] + styled["warnings"], "report": styled["report"]}
 
 
+def code_check(config, root, page):
+    """代码用到的控件互通端有没有：返回 (要处理的, 已知的, 说明)。"""
+    code = config.get("code") or {}
+    if page != "HT":
+        return [], {}, []
+    if not code.get("files"):
+        return [], {}, ["没查代码用到的控件：PC 的界面代码写好后，在 样式-HT.json 加 code（格式见 ux_verify.py 开头）"]
+    problems, known = [], {}
+    for text in ux_code.check(code["pc"], config["dir"], [root / f for f in code["files"]])["problems"]:
+        why = next((v for k, v in (code.get("known") or {}).items() if k and all(re.search(rf"(?<![\w.]){re.escape(w)}(?![\w])", text) for w in k.split())), None)
+        if why:
+            known[text] = why
+        else:
+            problems.append(text)
+    return problems, known, []
+
+
 def first_draft(args, key, folder, page, layout):
     """第一次自查时自动写出 样式-<页>.json 初稿，返回 (配置, 没找到画板的界面)。"""
     data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
@@ -93,12 +112,15 @@ def run(args):
     if not ux_prefab.grids(root, page):
         raise ux.UxError(f"{root} 里没有九宫表 share/ui_data/infovstylegrid_share.py，尺寸检查会大量误报；--root 要指向完整的项目")
     checked = ux_prefab.check(config["dir"], root=root)
+    missing_controls, settled, note = code_check(config, root, page)
+    checked = {**checked, "problems": checked["problems"] + missing_controls, "notes": checked["notes"] + note}
     tests = [str(root.parent / "_test")]
     jobs, outside = ux_preview.plan(config["dir"], read("组合"), (), tests)
     packs = [str(ux_preview.PACK)] if ux_preview.PACK.is_dir() else []
     preview = ux_preview.shots(config["dir"], folder / f"图-{page}" / "预览", jobs, tests + packs, args.seconds, outside)
     result = summary(checked, preview, ux_style.run(args), config.get("known") or {},
                      uncompared(config["dir"], config, read("组合")))
+    result["known"].update(settled)
     if drafted:  # 猜的对应关系没人看过，不能直接算通过
         result = {**result, "ok": False, "drafted": drafted}
         result["problems"].insert(0, f"样式-{page}.json 是自动写的初稿：核对 drafted 里的对应关系，missing 里稿子画了的补上，再跑一次")

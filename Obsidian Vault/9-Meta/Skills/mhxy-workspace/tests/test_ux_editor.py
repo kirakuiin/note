@@ -36,6 +36,14 @@ def test_external_change_reopens_unless_unsaved(answer):
     assert answer(labels, text, ["A.mhprefab"]) == 1
 
 
+def test_discard_only_for_named_files(answer):
+    labels, text = ["Save", "Discard", "Cancel"], "文件已修改，是否保存？\nx.nxgui/A.mhprefab"
+    assert answer(labels, text) == 2
+    assert answer(labels, text, (), ["B.mhprefab"]) == 2
+    assert answer(labels, text, (), ["A.mhprefab"]) == 1
+    assert answer(["Save", "Cancel"], text, (), ["A.mhprefab"]) == 1  # 没有不保存的选项就取消
+
+
 def test_save_refuses_unsaved_and_works_without_editor(tmp_path, monkeypatch):
     path = tmp_path / "A.mhprefab"
     path.write_bytes(b"old")

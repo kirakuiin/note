@@ -127,13 +127,20 @@ def test_check_finds_broken_structure(tmp_path, capsys):
     path.write_text(json.dumps(data), encoding="utf-8")
     assert p.main(["check", "--dir", str(pc)]) == 1
     assert "other.nxgui/y.mhprefab 不存在" in "\n".join(output(capsys)["problems"])
-    code = tmp_path / "shop.py"
-    code.write_text("self.rblOld.set_text('')", encoding="utf-8")
-    assert p.main(["check", "--dir", str(ht), "--pc", str(pc), "--code", str(code)]) == 1
+    assert p.main(["check", "--dir", str(ht), "--pc", str(pc)]) == 1
     problems = "\n".join(output(capsys)["problems"])
     for expected in ("Renamed 只在编辑器数据里有", "RichLabelOld 只在运行时数据里有", "编号重复"):
         assert expected in problems
-    assert "Child" not in problems  # 代码没用到的控件不报
+
+
+def test_rolling_text_must_be_one_line(tmp_path):
+    path = prefab(tmp_path / "x.nxgui" / "x_UI.mhprefab")
+    data = json.loads(path.read_bytes())
+    label = data["mhxy_data"]["MainMap"]["RichLabelOldMap"]
+    for text, expected in (("点击#r交换", True), ("玩家姓名", False)):
+        label.update(RollEnable=True, Text=text)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        assert any("滚动" in x for x in p.check(path.parent)["problems"]) is expected
 
 
 def test_draft_converts_text_and_known_pictures(work, monkeypatch, capsys):
