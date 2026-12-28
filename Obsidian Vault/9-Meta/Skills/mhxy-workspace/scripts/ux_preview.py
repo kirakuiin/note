@@ -76,9 +76,11 @@ def inside(task):
 
         def fill(ctrl, count):
             for name, child in list(vars(ctrl).items()):
-                if name.startswith("srlpal") and hasattr(child, "data_provider") and hasattr(child, "palITEM"):
+                if name.startswith("srlpal") and hasattr(child, "data_provider"):
                     child.data_provider = {"bindclass": Item}
                     child.data_provider = list(range(count))
+                elif name.startswith("prog") and hasattr(child, "set_rate"):
+                    child.set_rate(500)  # 不设就是空的，看不出填充图对不对
                 elif name.startswith("pal"):
                     fill(child, count)
 
@@ -86,8 +88,9 @@ def inside(task):
             for name in data.get("ObjList") or []:
                 child = data[name + "Map"]
                 yield from images(child)
-                if str(child.get("Filename") or "").endswith(".tcp"):
-                    yield child["Filename"].replace("\\", "/")
+                for value in child.values():  # 进度条、道具格、列表的图不在 Filename 里
+                    if isinstance(value, str) and value.endswith(".tcp"):
+                        yield value.replace("\\", "/")
 
         jobs, keep, original = iter(task["jobs"]), [], log.error
 

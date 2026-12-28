@@ -1,6 +1,7 @@
 """ux_need、ux_prefab：用虚构稿子和 prefab 测需求核对、拷贝、检查和生成初版；不访问网络，不调用找资源的工具。"""
 import json
 from pathlib import Path
+import struct
 import sys
 
 import pytest
@@ -265,3 +266,53 @@ def test_pictures_exports_what_the_project_lacks(work, monkeypatch, capsys):
     known, odd = output(capsys)["pictures"]
     assert known["resource"] == "common/blue_btn_按钮.tcp" and "file" not in known
     assert not odd["resource"] and image.open(odd["file"]).size == (50, 50)
+
+
+def test_check_finds_text_that_shows_wrong_in_game(tmp_path, capsys):
+    """编辑器截图看不出、游戏里才露出来的：没填文字的按钮、临时文本、互通端用宋体。"""
+    path = prefab(tmp_path / "Mx.nxgui" / "Mx_UI.mhprefab", "HT")
+    data = json.loads(path.read_bytes())
+    label = data["mhxy_data"]["MainMap"]["RichLabelOldMap"]
+    label.update(TextStyle=0, Font="宋体20")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert p.main(["check", "--dir", str(path.parent)]) == 1
+    problems = "\n".join(output(capsys)["problems"])
+    assert "是临时文本" in problems and "宋体20" in problems and "新按钮" not in problems
+    label.update(TextStyle=2, Font="华康圆体20", Type="Button")
+    del label["Text"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    p.main(["check", "--dir", str(path.parent)])
+    assert "新按钮" in "\n".join(output(capsys)["problems"])
+
+
+def test_check_finds_pictures_that_do_not_follow_the_box(tmp_path, monkeypatch, capsys):
+    root, folder = tmp_path / "mhimage", tmp_path / "Mx.nxgui"
+    path = prefab(folder / "Mx_UI.mhprefab", "HT")
+    pictures = folder / "_test_ht" / "wzife_ht"
+    pictures.mkdir(parents=True)
+    monkeypatch.setattr(ux_style, "RESOURCE_ROOT", str(tmp_path / "none"))
+    for name, size in {"icon": (44, 46, 0, 0), "wide": (85, 37, 0, 0), "glow": (79, 40, 39, 31)}.items():
+        (pictures / f"{name}.tcp").write_bytes(struct.pack("<2s7h", b"SP", 12, 1, 1, *size))
+    (root / "share" / "ui_data").mkdir(parents=True)
+    (root / "share" / "ui_data" / "infovstylegrid_share.py").write_text('x = {\n"wide": (23,25,0,0,0),\n}', encoding="utf-8")
+
+    def problems(icon=(44, 46), scale=(2.23, 1.565), at=(74, 147)):
+        data = json.loads(path.read_bytes())
+        main = data["mhxy_data"]["MainMap"]
+        main.update(ObjList=["ButtonIcon", "ButtonWide", "ButtonLost", "PanelGlow"],
+                    ButtonIconMap={"Type": "Button", "Name": "Icon", "Text": "", "Filename": "icon.tcp", "X": 300, "Y": 0, "Width": icon[0], "Height": icon[1]},
+                    ButtonWideMap={"Type": "Button", "Name": "Wide", "Text": "", "Filename": "wide.tcp", "X": 92, "Y": 160, "Width": 140, "Height": 37},
+                    ButtonLostMap={"Type": "Button", "Name": "Lost", "Text": "", "Filename": "lost.tcp", "X": 0, "Y": 0, "Width": 9, "Height": 9},
+                    PanelGlowMap={"Type": "ShadowPanel", "Name": "Glow", "X": at[0], "Y": at[1], "LocalScale": [*scale], "ObjList": ["AnimateRun"],
+                                  "AnimateRunMap": {"Type": "Animate", "Name": "Run", "Filename": "glow.tcp", "X": 39, "Y": 31}})
+        path.write_text(json.dumps(data), encoding="utf-8")
+        p.main(["check", "--root", str(root), "--dir", str(folder)])
+        result = output(capsys)
+        assert result["notes"] == ["找不到图，没查尺寸：lost.tcp"]
+        return [x for x in result["problems"] if "的框是" in x or "只盖住按钮" in x]
+
+    assert problems() == []  # 有九宫的可以拉宽；光效放大后盖满
+    assert "Icon 的框是 52×46，图是 44×46" in problems(icon=(52, 46))[0]
+    assert "Glow/Run 只盖住按钮 Wide" in problems(scale=(1.4, 1), at=(80, 148))[0]
+    p.main(["check", "--dir", str(folder)])
+    assert "没查图片尺寸" in output(capsys)["notes"][0]

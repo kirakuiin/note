@@ -5,7 +5,7 @@
   draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转；图片先按名字、再按图找资源，
          九宫格查工程的表；找不到的列出名字和位置。按图找的结果拼成一张核对图。第一次查要几分钟，放后台跑。
   pictures  取图：--art 按美术给的 SVN 地址只更新那一个目录；--frame 列出稿子窗口用到的图对应哪个资源，工程里没有的导出稿子原图。
-  check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --pc 时再查互通端缺了哪些控件。
+  check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --root 时再查图片尺寸，给 --pc 时再查互通端缺了哪些控件。
 
 prefab 正在编辑器里打开时不能从外面写，先切到别的文件。退出码：0 成功；1 失败或检查有问题。
 """
@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -153,8 +154,56 @@ def copy(sources, target, renames, page):
 
 # ---------- check ----------
 
-def check(folder, only=(), pc=None, code=()):
-    folder, problems = Path(folder), []
+def picture(name, page, folder, root):
+    """资源文件头里的 (宽, 高, 中心点 x, y)；依次找工程本地、项目的 _test、整包资源，找不到返回 None。"""
+    pack = "wzife_ht" if page == "HT" else "wzife"
+    for base in (folder / ("_test_ht" if page == "HT" else "_test_pc"), root.parent / "_test", Path(style.RESOURCE_ROOT)):
+        try:
+            with open(base / pack / name, "rb") as f:
+                head = f.read(16)
+        except OSError:
+            continue
+        if len(head) == 16 and head[:2] in (b"SP", b"TP"):
+            return struct.unpack("<4h", head[8:])
+    return None
+
+
+def misfits(main, page, folder, root, table):
+    """改了宽高但图不会跟着变的：九宫表里没有的按钮、只认缩放的动画。返回 (问题, 找不到的图)。"""
+    wrong, lost = [], []
+
+    def visit(parent, where, x, y, sx, sy, buttons):
+        children = [parent[name + "Map"] for name in parent.get("ObjList") or []]
+        placed = []
+        for c in children:
+            scale = c.get("LocalScale") or (1, 1)
+            placed.append((c, x + (c.get("X") or 0) * sx, y + (c.get("Y") or 0) * sy, sx * scale[0], sy * scale[1]))
+        buttons = buttons + [(c["Name"], a, b, (c.get("Width") or 0) * u, (c.get("Height") or 0) * v) for c, a, b, u, v in placed if c.get("Type") == "Button"]
+        for c, a, b, u, v in placed:
+            here, name = where + str(c.get("Name")), c.get("Filename")
+            image = picture(name, page, folder, root) if name and c.get("Type") in ("Button", "Animate") else None
+            if name and c.get("Type") in ("Button", "Animate") and not image:
+                lost.append(name)
+            if image and c["Type"] == "Button":
+                key = re.sub(r"\.tcp$", "", name.lower())
+                grid = table.get(key) or table.get(re.sub("^vstyle/", "", key)) or (0, 0, 0, 0)
+                box = c.get("Width") or 0, c.get("Height") or 0
+                if any(abs(box[i] - image[i]) > 1 and not grid[2 * i] + grid[2 * i + 1] for i in (0, 1)):
+                    wrong.append(f"{here} 的框是 {box[0]}×{box[1]}，图是 {image[0]}×{image[1]} 而且没有九宫、不会拉伸，会露出别的帧或缺边；框改成和图一样大")
+            if image and c["Type"] == "Animate":
+                left, top, width, height = a - image[2] * u, b - image[3] * v, image[0] * u, image[1] * v
+                for button, bx, by, bw, bh in buttons:
+                    both = max(0, min(left + width, bx + bw) - max(left, bx)) * max(0, min(top + height, by + bh) - max(top, by))
+                    if both > 0.5 * width * height and both < 0.9 * bw * bh:  # 大半落在按钮上，是给它配的光效
+                        wrong.append(f"{here} 只盖住按钮 {button} 的 {both / (bw * bh):.0%}：动画不跟宽高变，要改缩放（LocalScale）并对齐按钮中心")
+            visit(c, here + "/", a, b, u, v, buttons)
+    visit(main, "", 0, 0, 1, 1, [])
+    return wrong, lost
+
+
+def check(folder, only=(), pc=None, code=(), root=None):
+    folder, problems, lost = Path(folder), [], []
+    tables = {}
     files = sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only)
     if not files:
         raise ux.UxError(f"{folder} 里没有要查的 prefab")
@@ -179,8 +228,17 @@ def check(folder, only=(), pc=None, code=()):
                 wrong.append(f"{where or '根节点'} 两层数据的位置不同")
             if control.get("Type") == "Button" and "Text" not in control:
                 wrong.append(f"{where} 没填文字，游戏里会显示“新按钮”；不要文字就填空")
+            if control.get("Type") == "RichLabel" and control.get("TextStyle") == 0:
+                wrong.append(f"{where} 是临时文本，游戏里会发淡并提示有待确认文案；改成正式文本（TextStyle 2）或程序文本（1）")
             if data["mhxy_data"].get("ResourceMode") == "HT" and "宋体" in str(control.get("Font")):
                 wrong.append(f"{where} 用的是{control['Font']}，互通端界面用华康圆体")
+        if root:
+            page = "HT" if data["mhxy_data"].get("ResourceMode") == "HT" else "PC"
+            if page not in tables:
+                tables[page] = {**grids(Path(root), page), **slices(folder / "grid.txt")}
+            found, missing = misfits(data["mhxy_data"]["MainMap"], page, folder, Path(root), tables[page])
+            wrong += found
+            lost += missing
         if pc:
             stem = re.sub("^M", "", path.stem)
             other = Path(pc) / f"{stem}.mhprefab"
@@ -194,7 +252,8 @@ def check(folder, only=(), pc=None, code=()):
             else:
                 wrong.append(f"PC 没有对应的 {stem}")
         problems += [f"{path.name}：{w}" for w in wrong]
-    return {"ok": not problems, "files": len(files), "problems": problems}
+    notes = [f"找不到图，没查尺寸：{n}" for n in dict.fromkeys(lost)] if root else ["没查图片尺寸：要加 --root <项目>"]
+    return {"ok": not problems, "files": len(files), "problems": problems, "notes": notes}
 
 
 # ---------- draft ----------
@@ -257,8 +316,17 @@ def grids(root, page):
         shared, _, mobile = path.read_text(encoding="utf-8", errors="replace").partition("HTGridTableDic")
     except OSError:
         return {}
-    return {name.lower(): [int(v) for v in values.split(",")[:4]] for text in ([shared, mobile] if page == "HT" else [shared])
+    return {**parse_grids(shared), **(parse_grids(mobile) if page == "HT" else {})}
+
+
+def parse_grids(text):
+    return {name.lower(): [int(v) for v in values.split(",")[:4]]
             for name, values in re.findall(r'^\s*"([^"]+)"\s*:\s*\((\s*\d+\s*(?:,\s*\d+\s*){3,})', text, re.M)}
+
+
+def slices(path):
+    """界面工程自己加的、还没进项目总表的九宫。"""
+    return parse_grids(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else {}
 
 
 def merge_slices(items):
@@ -554,6 +622,7 @@ def main(argv=None):
     two.add_argument("--panel", nargs="*", default=[], metavar="节点id=名字", help="稿子里的这些分组做成面板，编辑器以后换不了父节点，要先分好")
     three = sub.add_parser("check", help="检查结构")
     three.add_argument("--dir", required=True)
+    three.add_argument("--root", help="项目目录：再查按钮的框和图是否一样大、光效盖不盖得满按钮")
     three.add_argument("--only", nargs="*", default=[])
     three.add_argument("--pc", help="PC 工程目录：查互通端缺了哪些控件")
     three.add_argument("--code", nargs="*", default=[], help="界面代码文件：只报代码用到的控件")
@@ -574,7 +643,7 @@ def main(argv=None):
         elif args.action == "pictures":
             result = {"ok": True, **fetch(args)}
         else:
-            result = check(args.dir, args.only, args.pc, args.code)
+            result = check(args.dir, args.only, args.pc, args.code, args.root)
     except (ux.UxError, workspace.WorkspaceError, OSError) as error:
         result = {"ok": False, "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=1))

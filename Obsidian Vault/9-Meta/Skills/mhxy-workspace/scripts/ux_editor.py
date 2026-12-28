@@ -4,6 +4,7 @@
   convert  旧格式（.json、.py）转 prefab，或把 PC 的 prefab 转成互通端初版；不覆盖已有文件，来源不动。
   shot     截图存成 PNG，看完切回原来打开的文件。
   call     调用编辑器的任一工具，参数是 JSON；用于会弹提示的操作，如保存。
+  save()   给别的脚本用：改工程里的 prefab 一律用它写。直接写的话，文件在编辑器里开着就会弹「被外部更改」并卡住编辑器。
 
 过程中的弹窗全部自动关掉：提示直接确认，有选择的按 answer() 选不覆盖、不删除、不同步的那个，内容和选择都记在 popups。
 实在关不掉的才列在 blocked。退出码：0 成功；1 失败、有文件没转成，或有弹窗关不掉。
@@ -48,15 +49,29 @@ def write():
         except FileNotFoundError:
             return
 
-def answer(labels):
-    """选哪个按钮：只有一个就点它；否则按顺序选第一个有的；都没有返回 None，直接关窗口。"""
+def answer(labels, text="", unsaved=()):
+    """选哪个按钮：只有一个就点它；否则按顺序选第一个有的；都没有返回 None，直接关窗口。
+
+    文件被外部更改时重新打开，否则编辑器留着旧内容，之后一保存就把新内容盖掉；里面有没保存的改动才忽略。
+    """
     if len(labels) == 1:
         return 0
+    if "被外部更改" in text and not any(name in text for name in unsaved):
+        for i, label in enumerate(labels):
+            if "重新打开" in label:
+                return i
     for wanted in ("不改", "直接保存", "强制保存", "30分钟后", "否", "no", "取消", "cancel", "忽略", "关闭", "知道了"):
         for i, label in enumerate(labels):
             if label.replace("&", "").strip().lower().startswith(wanted):
                 return i
     return None
+
+def unsaved():
+    try:
+        documents = sys.modules["nxconverter.pencil2nxgui.processor"].EditContext.instance().documents
+        return [os.path.basename(str(d.document_physical_path)) for d in documents.document_list if d.is_modified()]
+    except Exception:  # 查不到就当都没保存，宁可忽略
+        return [""]
 
 def native():
     """编辑器弹出的系统窗口（选文件之类），Qt 看不到。"""
@@ -106,7 +121,7 @@ def guard():
             text = " ".join(t for t in [box.windowTitle()] + [w.text() for w in box.findChildren(QtWidgets.QLabel) if w.isVisible()]
                             + [w.toPlainText() for w in box.findChildren(QtWidgets.QTextEdit) if w.isVisible()] if t)
             buttons = [b for b in box.findChildren(QtWidgets.QPushButton) if b.isVisible() and b.isEnabled() and b.text().strip()]
-            index = answer([b.text() for b in buttons])
+            index = answer([b.text() for b in buttons], text, unsaved())
             count = seen((id(box), text), text, "关闭窗口［%%s］" %% "、".join(b.text() for b in buttons) if index is None else buttons[index].text())
             # 点击放到下一轮执行：按钮可能再弹一个窗口，不能把定时器自己占住
             if index is not None and count == 1:
@@ -262,6 +277,47 @@ class Session:
         if self.copied and Path(self.copied).name.startswith("ux_editor_task_"):
             Path(self.copied).unlink(missing_ok=True)
         self.folder.cleanup()
+
+
+def save(files, seconds=15):
+    """把 {路径: 字节} 写进工程，编辑器里开着的跟着重新载入，返回处理掉的弹窗。
+
+    弹窗出来后编辑器就不响应调用了，所以应答要在写之前装好。编辑器里有没保存改动的文件不写。
+    """
+    files = {Path(p): data for p, data in files.items()}
+
+    def write():
+        for path, data in files.items():
+            path.write_bytes(data)
+    try:
+        listed = json.loads(call("document.list"))
+    except ux.UxError as error:
+        if "连不上" not in str(error):
+            raise
+        write()  # 编辑器没开
+        return []
+    opened = [d for d in listed if any(str(d.get("path")).replace("\\", "/").lower().endswith(f"{p.parent.name}/{p.name}".lower()) for p in files)]
+    if busy := [Path(d["path"]).name for d in opened if d.get("is_modified")]:
+        raise ux.UxError(f"编辑器里有没保存的改动，先保存或放弃：{'、'.join(busy)}")
+    if not opened:
+        write()
+        return []
+    before = current()
+    with Session(seconds=seconds) as session:
+        write()
+        end, state = time.time() + 5, {}
+        while time.time() < end:  # 设成自动载入的文件不弹窗
+            state = session.read()
+            if state["popups"] and not state["blocked"]:
+                break
+            time.sleep(0.2)
+        call("document.list", timeout=seconds)  # 能返回说明弹窗都关了
+        if before and current() != before:  # 重新打开会切走用户正在看的文件
+            call("document.open_mhprefab", file_path=before)
+        state = session.read()
+    if state["blocked"]:
+        raise ux.UxError(f"文件已写，但编辑器的弹窗关不掉：{state['blocked']}")
+    return state["popups"]
 
 
 # ---------- convert ----------

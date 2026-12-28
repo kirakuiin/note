@@ -28,6 +28,31 @@ def test_answer_never_overwrites_or_deletes(answer, labels, chosen):
     assert answer(labels) == chosen
 
 
+def test_external_change_reopens_unless_unsaved(answer):
+    text, labels = "工程文件被改变 梦幻工程文件被外部更改:<br>A.mhprefab", ["重新打开并应用外部更改", "忽略"]
+    assert answer(labels, text) == 0
+    assert answer(["全部重新打开并应用外部更改", "全部忽略"], text) == 0
+    assert answer(labels, text, ["B.mhprefab"]) == 0
+    assert answer(labels, text, ["A.mhprefab"]) == 1
+
+
+def test_save_refuses_unsaved_and_works_without_editor(tmp_path, monkeypatch):
+    path = tmp_path / "A.mhprefab"
+    path.write_bytes(b"old")
+    listed = [{"path": f"{tmp_path.name}/A.mhprefab", "is_modified": True}]
+    monkeypatch.setattr(e, "call", lambda *a, **k: json.dumps(listed))
+    with pytest.raises(ux.UxError, match="没保存"):
+        e.save({path: b"new"})
+    assert path.read_bytes() == b"old"
+    listed.clear()
+    assert e.save({path: b"new"}) == [] and path.read_bytes() == b"new"
+
+    def closed(*a, **k):
+        raise ux.UxError("连不上界面编辑器")
+    monkeypatch.setattr(e, "call", closed)
+    assert e.save({path: b"newer"}) == [] and path.read_bytes() == b"newer"
+
+
 def test_old_py_is_nested(tmp_path):
     source = tmp_path / "Shop.py"
     source.write_text(OLD, encoding="utf-8")
