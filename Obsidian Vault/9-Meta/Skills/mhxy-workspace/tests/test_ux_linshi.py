@@ -128,3 +128,23 @@ def test_replace_refuses_missing_or_temporary_target(work, monkeypatch):
 
 def test_other_end_controls_are_found_by_name(work):
     assert l.used_pictures(work[1]) == {"1x_Dialog_A_UI.mhprefab": {"Plate": OLD}}
+
+
+def test_picture_cut_with_background_ignores_corners():
+    image = pytest.importorskip("PIL.Image")
+    formal = image.new("RGBA", (40, 20), (90, 90, 120, 255))
+    for x, y in ((0, 0), (39, 0), (0, 19), (39, 19)):
+        formal.putpixel((x, y), (0, 0, 0, 0))
+    cut = image.new("RGBA", (40, 20), (176, 184, 208, 255))
+    cut.alpha_composite(formal)
+    assert l.gap(cut, formal) == (0, 0)
+    clear = image.new("RGBA", (40, 20), (0, 0, 0, 0))
+    assert l.gap(image.new("RGBA", (40, 20), (176, 184, 208, 255)), clear)[0] > l.CLOSE  # 透明图不能当成一样
+
+
+def test_suggests_control_size_when_picture_cannot_stretch():
+    image = pytest.importorskip("PIL.Image")
+    bar, formal = image.new("RGBA", (60, 14), (150, 250, 140, 255)), image.new("RGBA", (26, 12), (150, 250, 140, 255))
+    assert l.resized([bar], [formal], (1, 1, 0, 0)) == [60, 12]
+    assert l.resized([bar], [image.new("RGBA", (26, 12), (30, 30, 30, 255))], (1, 1, 0, 0)) is None
+    assert l.resized([bar], [image.new("RGBA", (26, 30), (150, 250, 140, 255))], (1, 1, 0, 0)) is None

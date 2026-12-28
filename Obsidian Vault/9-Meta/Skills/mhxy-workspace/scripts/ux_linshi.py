@@ -97,13 +97,19 @@ def nine(image, size, grid):
 
 
 def gap(a, b):
-    """两张同样大小的图垫在黑底和白底上比，返回 (平均色差, 看得出不同的像素占比)，取差得多的一次。"""
-    from PIL import Image, ImageChops
-    worst = (0, 0)
-    for shade in (0, 255):
+    """两张同样大小的图垫在黑底和白底上比，返回 (平均色差, 看得出不同的像素占比)，取差得多的一次。
+
+    a 是连着界面底色切下来的（整张不透明，b 只有边角透明）时，垫 a 角上的颜色比，不把四角算成差别。
+    """
+    from PIL import Image, ImageChops, ImageStat
+    worst, backs = (0, 0), [(0, 0, 0, 255), (255, 255, 255, 255)]
+    clear = b.getchannel("A")
+    if a.getchannel("A").getextrema()[0] == 255 and clear.getextrema()[0] < 255 and ImageStat.Stat(clear).mean[0] > 230:
+        backs = [a.getpixel((0, 0))]
+    for color in backs:
         flat = []
         for image in (a, b):
-            back = Image.new("RGBA", image.size, (shade, shade, shade, 255))
+            back = Image.new("RGBA", image.size, color)
             back.alpha_composite(image)
             flat.append(back.convert("RGB"))
         bands = ImageChops.difference(*flat).split()
@@ -129,6 +135,18 @@ def compare(temporary, candidate, grid):
     return worst
 
 
+def resized(temporary, candidate, grid):
+    """正式图只差几个像素、又不能往那个方向拉时，控件该改成多大：返回 [宽, 高]，不像就返回 None。进度条、按钮常见。"""
+    if not temporary or not candidate:
+        return None
+    size, own, grid = temporary[0].size, candidate[0].size, grid or (0, 0, 0, 0)
+    want = tuple(size[i] if grid[2 * i] + grid[2 * i + 1] else own[i] for i in (0, 1))
+    if want == size or any(abs(want[i] - size[i]) > 4 for i in (0, 1)):
+        return None
+    result = compare([temporary[0].resize(want)], candidate[:1], grid)
+    return list(want) if result and result[0] <= SAME else None
+
+
 def possible(names, looks, table, folders):
     """只读文件头，留下可能一样的 {资源: [临时图]}：帧数够，大小相同或有九宫能拉过去。资源在网络盘上，同时读。"""
     def header(name):
@@ -149,7 +167,7 @@ def possible(names, looks, table, folders):
         grid = table.get(re.sub(r"\.tcp$", "", name.lower())) or (0, 0, 0, 0)
         for temporary, images in looks.items():
             if images and kind in (b"SP", b"TP") and directions * frames >= len(images) and (
-                    images[0].size == (width, height) or any(grid) or max(abs(images[0].width - width), abs(images[0].height - height)) <= 1):
+                    images[0].size == (width, height) or any(grid) or max(abs(images[0].width - width), abs(images[0].height - height)) <= 4):
                 result.setdefault(name, []).append(temporary)
     return result
 
@@ -204,21 +222,23 @@ def match(folder, root, other, search, config):
                 for control in controls:
                     if hit := theirs.get(file.removeprefix("M"), {}).get(control.rsplit("/", 1)[-1]):
                         peers.setdefault(hit, None)
-            found, states = [], []
+            found, states, sizes = [], [], []
             for file in (f for f, wanted in maybe.items() if name in wanted):
                 result = compare(frames, pictures.tcp(file), table.get(re.sub(r"\.tcp$", "", file.lower())))
                 if not result and len(frames) > 1 and same_picture(compare(frames[:1], pictures.tcp(file), table.get(re.sub(r"\.tcp$", "", file.lower())))):
                     states.append(file)  # 临时图的按下、禁用等状态多是自己调色生成的，只有平时的样子可靠
+                if not result and (want := resized(frames, pictures.tcp(file), table.get(re.sub(r"\.tcp$", "", file.lower())))):
+                    sizes.append({"file": file, "control_size": want})
                 if result:
                     found.append({"file": file, "difference": round(result[0], 1), "same": same_picture(result)})
             found.sort(key=lambda f: (not f["same"], f["file"] not in peers, f["difference"]))
             row = {"number": number, "temporary": name, "size": list(frames[0].size) if frames else None, "frames": len(frames), "used_by": places,
-                   "same": [f["file"] for f in found if f["same"]][:5], "same_first_frame": states[:5], "similar": [f for f in found if not f["same"]][:3],
+                   "same": [f["file"] for f in found if f["same"]][:5], "same_first_frame": states[:5], "same_if_resized": sizes[:3], "similar": [f for f in found if not f["same"]][:3],
                    "other_end": [p for p in peers if not prefab.is_linshi(p)]}
             rows.append(row)
             if frames and not any(f.getchannel("A").getextrema()[1] for f in frames):
                 row["note"] = "整张透明，看不见；不需要图的话去掉引用就行"
-            show = (row["same"] or states or row["other_end"] or [f["file"] for f in row["similar"]] or [None])[0]
+            show = (row["same"] or states or [s["file"] for s in sizes] or row["other_end"] or [f["file"] for f in row["similar"]] or [None])[0]
             if frames and show and pictures.tcp(show):
                 pairs.append((f"{number}{'' if row['same'] else '?'}", frames[0], show))
         out = root / workspace.DIRECTORY / "linshi"
@@ -228,7 +248,7 @@ def match(folder, root, other, search, config):
             result["check_picture"] = prefab.sheet(pairs, pictures, out / f"核对-{page}.png")
         lines = ["# 要 GUI 出的图", "", "正式路径以 GUI 提交的为准，不要提交到 linshi 目录。", "", "| 界面 | 控件 | 尺寸 | 帧数 | 样图 |", "| --- | --- | --- | --- | --- |"]
         for row in rows:
-            if row["same"] or row["same_first_frame"] or "note" in row:
+            if row["same"] or row["same_first_frame"] or row["same_if_resized"] or "note" in row:
                 continue
             image = out / f"{Path(row['temporary']).stem}-{page}.png"
             if looks[row["temporary"]]:
