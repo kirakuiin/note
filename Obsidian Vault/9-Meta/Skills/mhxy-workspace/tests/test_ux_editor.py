@@ -61,6 +61,38 @@ def test_save_refuses_unsaved_and_works_without_editor(tmp_path, monkeypatch):
     assert e.save({path: b"newer"}) == [] and path.read_bytes() == b"newer"
 
 
+def test_editor_open_but_service_down_never_writes(tmp_path, monkeypatch):
+    def refused(*a, **k):
+        raise e.urllib.error.URLError("refused")
+    monkeypatch.setattr(e.urllib.request, "urlopen", refused)
+    path = tmp_path / "a.mhprefab"
+    monkeypatch.setattr(e, "running", lambda: True)
+    with pytest.raises(ux.UxError, match="MCP 服务断了"):
+        e.save({path: b"1"})
+    assert not path.exists()
+    monkeypatch.setattr(e, "running", lambda: False)
+    assert e.save({path: b"1"}) == [] and path.read_bytes() == b"1"
+
+
+def test_working_document_is_opened_first(monkeypatch):
+    class Quiet:
+        def __init__(self, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return {"popups": [], "blocked": None}
+    used = []
+
+    def call(tool, *a, **k):
+        used.append(tool)
+        return json.dumps([{"path": "M.nxgui/open.mhprefab"}]) if tool == "document.list" else "{}"
+    monkeypatch.setattr(e, "Session", Quiet)
+    monkeypatch.setattr(e, "call", call)
+    for name, opens in (("P:/x/M.nxgui/open.mhprefab", False), ("open.mhprefab", False), ("P:/x/M.nxgui/reopen.mhprefab", True)):
+        used.clear()
+        e.guarded("document.set_working_document", 5, identifier=name)
+        assert ("document.open_mhprefab" in used) is opens and used[-1] == "document.set_working_document"
+
+
 def test_old_py_is_nested(tmp_path):
     source = tmp_path / "Shop.py"
     source.write_text(OLD, encoding="utf-8")

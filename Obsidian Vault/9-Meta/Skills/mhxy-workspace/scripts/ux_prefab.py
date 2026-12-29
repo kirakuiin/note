@@ -339,6 +339,36 @@ def misfits(main, page, folder, root, table):
     return wrong, lost
 
 
+def misdrawn(main, page, folder, root, table):
+    """框摆对了、画出来却不对的图片：没有九宫却拉大的会重复画出接缝，资源自带中心点偏移的会偏出底框。"""
+    wrong = []
+
+    def visit(parent, where):
+        images = []
+        for key in parent.get("ObjList") or []:
+            c = parent[key + "Map"]
+            here, name = where + str(c.get("Name")), str(c.get("Filename") or "")
+            x, y, w, h = (c.get(k) or 0 for k in ("X", "Y", "Width", "Height"))
+            image = picture(name.removeprefix("wzife/"), page, folder, root) if name and c.get("Type") == "Image" else None
+            if image:
+                images.append((here, x, y, w, h, image, c.get("Flag") or 0, [abs(s) for s in c.get("LocalScale") or (1, 1)]))
+                low = re.sub(r"^wzife(_ht)?/|\.tcp$", "", name.lower())
+                grid = (c.get("GridInfo") or table.get(low) or table.get(re.sub("^vstyle/", "", low)) or (0, 0, 0, 0))[:4]
+                for i, (side, size) in enumerate((("宽", w), ("高", h))):
+                    if (c.get("Flag") or 0) & (i + 1) and size > image[i] + 1 and not grid[2 * i] + grid[2 * i + 1]:
+                        wrong.append(f"{here} {side} {size}，图只有 {image[i]}，这个方向没有九宫，多出来的会从头再画一遍；{side}改成 {image[i]} 或换能拉伸的图")
+            visit(c, here + "/")
+        for here, x, y, w, h, image, flag, scale in images:
+            if flag or max(abs(image[2]), abs(image[3])) < 4 or scale != [1, 1]:
+                continue
+            for _, a, b, c, d, *_ in images:  # 按框看在底框正中，说明摆的时候没算偏移
+                if w < c <= 3 * w and h < d <= 3 * h and abs(x + w / 2 - a - c / 2) <= 2 and abs(y + h / 2 - b - d / 2) <= 2:
+                    wrong.append(f"{here} 的框在底框正中，但图自带偏移，画出来右 {-image[2]}、下 {-image[3]}；位置改成 {round(a + c / 2 - image[0] / 2 + image[2])}, {round(b + d / 2 - image[1] / 2 + image[3])}")
+                    break
+    visit(main, "/")
+    return wrong
+
+
 def crowded(main, filled=lambda name: False):
     """显示着的文字互相压住三成以上，或超出窗口。字宽按字号估：汉字一格，其他半格。
 
@@ -413,7 +443,7 @@ def check(folder, only=(), pc=None, root=None):
             if page not in tables:
                 tables[page] = {**grids(Path(root), page), **slices(folder / "grid.txt")}
             found, missing = misfits(data["mhxy_data"]["MainMap"], page, folder, Path(root), tables[page])
-            wrong += found
+            wrong += found + misdrawn(data["mhxy_data"]["MainMap"], page, folder, Path(root), tables[page])
             lost += missing
             wrong += measured(nodes, codes.get(re.sub("^M(?=\\d)", "", path.name), []))
             if zero := cleared_grids(nodes, tables[page]):

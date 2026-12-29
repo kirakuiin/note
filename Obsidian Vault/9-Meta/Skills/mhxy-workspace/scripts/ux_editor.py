@@ -3,7 +3,7 @@
 
   convert  旧格式（.json、.py）转 prefab，或把 PC 的 prefab 转成互通端初版；不覆盖已有文件，来源不动。
   shot     截图存成 PNG，看完切回原来打开的文件。
-  call     调用编辑器的任一工具，参数是 JSON；用于会弹提示的操作，如保存。
+  call     调用编辑器的任一工具，参数是 JSON；打开、设工作文档、保存都用它：直接调 MCP 弹了窗没人关，编辑器的服务会断。
   save()   给别的脚本用：改工程里的 prefab 一律用它写。直接写的话，文件在编辑器里开着就会弹「被外部更改」并卡住编辑器。
 
 过程中的弹窗全部自动关掉：提示直接确认，有选择的按 answer() 选不覆盖、不删除、不同步的那个，内容和选择都记在 popups。
@@ -210,6 +210,23 @@ def test():
 '''
 
 
+def running():
+    """编辑器的窗口还在不在：弹窗卡久了它的 MCP 服务会断，窗口却还开着。"""
+    import ctypes
+    from ctypes import wintypes
+    user, found = ctypes.windll.user32, []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(window, _):
+        title = ctypes.create_unicode_buffer(500)
+        user.GetWindowTextW(window, title, 500)
+        if user.IsWindowVisible(window) and "NeoX Game Editor" in title.value:
+            found.append(title.value)
+        return True
+    user.EnumWindows(each, 0)
+    return bool(found)
+
+
 def call(tool, timeout=60, **arguments):
     """调用编辑器的工具，返回文字结果；工具报错时抛出。"""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).encode()
@@ -220,6 +237,8 @@ def call(tool, timeout=60, **arguments):
     except TimeoutError:
         raise ux.UxError(f"编辑器 {timeout} 秒没有返回：{tool}") from None
     except (urllib.error.URLError, ConnectionError) as error:
+        if running():
+            raise ux.UxError("编辑器开着，但它的 MCP 服务断了：请用户存好改动，关掉重开编辑器") from None
         raise ux.UxError(f"连不上界面编辑器（{URL}），先打开编辑器：{error}") from None
     reply = json.loads(text[text.index("data:") + 5:] if text.lstrip().startswith("event:") else text)
     if "error" in reply:
@@ -289,7 +308,7 @@ def save(files, seconds=15, discard=()):
     """把 {路径: 字节} 写进工程，编辑器里开着的跟着重新载入，返回处理掉的弹窗。
 
     弹窗出来后编辑器就不响应调用了，所以应答要在写之前装好。编辑器里有没保存改动的文件不写；
-    用户同意放弃的，把文件名写进 discard，只对这几个生效。
+    用户同意放弃的，把文件名写进 discard，只对这几个生效。编辑器开着却连不上时也不写：查不到它开着哪些文件。
     """
     files = {Path(p): data for p, data in files.items()}
 
@@ -423,10 +442,16 @@ def convert(sources, folder, page, seconds):
 def guarded(tool, seconds, **arguments):
     with Session(seconds=seconds) as session:
         try:
+            wanted = str(arguments.get("identifier") or "").replace("\\", "/")
+            if tool == "document.set_working_document" and wanted:  # 没开着的文件它不会打开，而是弹选文件窗口
+                opened = [str(d.get("path")).replace("\\", "/") for d in json.loads(call("document.list", seconds))]
+                if not any(wanted.lower().endswith(p.lower()) or p.lower().endswith("/" + wanted.lower()) for p in opened if p):
+                    call("document.open_mhprefab", seconds, file_path=wanted)
             text = call(tool, seconds, **arguments)
         except ux.UxError as error:
-            blocked = session.read()["blocked"]
-            raise ux.UxError(f"{error}；停在弹窗：{blocked}" if blocked else str(error)) from None
+            state = session.read()
+            closed = "、".join(p["text"] for p in state["popups"])
+            raise ux.UxError(f"{error}" + (f"；停在弹窗：{state['blocked']}" if state["blocked"] else f"；关掉了弹窗：{closed}" if closed else "")) from None
         return text, session.read()["popups"]
 
 
