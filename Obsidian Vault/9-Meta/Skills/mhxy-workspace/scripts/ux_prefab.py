@@ -694,7 +694,7 @@ def draft(args):
     cache = global_config.parent / "figma-cache"
     if not (cache / key / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data = ux.load_file(key, cache, {})[0]
+    data = ux.load_file(key, cache)[0]
     nodes = accept.select_page(data, args.page)[1]
     window = next((n for board in nodes.values() for n in ux.visible(board) if n["id"] == args.frame), None)
     if window is None:
@@ -818,7 +818,7 @@ def fetch(args):
     cache, warnings = global_config.parent / "figma-cache", []
     if not (cache / key / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data = ux.load_file(key, cache, {})[0]
+    data = ux.load_file(key, cache)[0]
     nodes = accept.select_page(data, args.page)[1]
     window = next((n for b in nodes.values() for n in ux.visible(b) if n["id"] == args.frame), None)
     if window is None:

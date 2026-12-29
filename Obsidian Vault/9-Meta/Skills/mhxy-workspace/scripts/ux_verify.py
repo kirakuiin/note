@@ -125,7 +125,7 @@ def code_check(config, root, page):
 
 def first_draft(args, key, folder, page, layout):
     """第一次自查时自动写出 样式-<页>.json 初稿，返回配置。"""
-    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
+    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache")
     boards, nodes = ux_accept.select_page(data, page)
     pairs, missing = ux_style.guess(args.dir, boards, nodes, (data.get("components") or {}, data.get("componentSets") or {}), layout)
     config = {"drafted": {"missing": missing}, "dir": str(args.dir), "pairs": pairs, "decisions": {}}
@@ -137,7 +137,7 @@ def suggest(args, key, config, page, layout, missed):
     """没比过的界面和页签，去稿子里找最像的画板：[{"ui", "board", ...}]，核对后抄进 pairs。"""
     if not any("#" not in m and "·" not in m for m in missed):
         return []
-    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
+    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache")
     boards, nodes = ux_accept.select_page(data, page)
     extra = {}
     for name in missed:

@@ -130,7 +130,7 @@ def run(args):
     cache = global_config.parent / "figma-cache"
     if not (cache / key / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data, _ = ux.load_file(key, cache, {})
+    data, _ = ux.load_file(key, cache)
     boards = ux_accept.select_page(data, args.page)[0]
     pc = ux_accept.select_page(data, "PC")[0] if args.page == "HT" else None
     folder = personal / "figma" / key

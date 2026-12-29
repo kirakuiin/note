@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
 """把整份 UX 交互稿（Figma）拆成界面清单、复用来源和 PC／HT 对照。
 
-流程说明见 references/ux-doc.md。一个链接处理整份文件，只请求 Figma 一次并缓存到本机，
+流程说明见 references/ux-doc.md。一个链接处理整份文件，只取一次并缓存到本机，
 拆分全部在本地完成。只认公司的交互文档模板：`文档布局` 下的 `Comp_*` 画板，标题旁有
 `工程标注`／`视觉标注`。认不出的内容写进 warnings，不静默丢弃。
 
-token 只在内存中使用：先取环境变量 FIGMA_TOKEN，没有就用技能库里 figma-link-reader 的共享 token。
+取稿走用户登录过的浏览器（见 ux_figma.py），不用令牌。
 退出码：0 成功；1 失败。
 """
 import argparse
 from difflib import SequenceMatcher
-import importlib.util
 import json
-import os
 from pathlib import Path
 import re
 import sys
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
-from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_figma  # noqa: E402
 import workspace  # noqa: E402
 
 LAYOUT = "文档布局"  # 正式稿的画板容器；初稿不在里面
@@ -31,7 +28,6 @@ TITLE_SIZE, NOTE_SIZE = 50, 24  # 模板字号：标题 52，说明 25～28，�
 LEFT_WIDTH = 1050  # 画板左栏（界面图和标题）的宽度，右栏是说明
 MIN_PICTURE = 60  # 小于这个尺寸的贴图是图标，不会带规则文字
 SAME_ROW = 80  # 标注和标题算同一行的最大高度差
-MAX_BYTES = 300 << 20
 MOCKUP = re.compile(r"^(DesignInstance|设计底图|Component )")
 SAME_AS_PC = re.compile(r"与\s*pc[^，。]{0,6}(一致|相同)", re.I)
 SOURCE = re.compile(r"复用|微调|参考|沿用|对比现有")
@@ -41,7 +37,7 @@ COPY, ADAPT, SAME, BUILD = "拷贝现有界面", "照现有界面改", "看 PC �
 
 
 class UxError(Exception):
-    """可直接显示的错误；不包含 token 或服务器原始响应。"""
+    """可直接显示的错误。"""
 
 
 # ---------- 取稿 ----------
@@ -57,51 +53,23 @@ def parse_link(link):
     return match[2] or match[1], node.replace("-", ":") if node else None
 
 
-def load_token(config):
-    token = os.environ.get("FIGMA_TOKEN")
-    if token:
-        return token
-    for library in workspace.skill_libraries(config):
-        script = library / "figma-link-reader" / "scripts" / "figma_reader.py"
-        if not script.is_file():
-            continue
-        try:
-            spec = importlib.util.spec_from_file_location("figma_reader", script)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            token = module.get_token()
-        except Exception as error:  # 只报类型：原始信息可能带配置内容
-            raise UxError(f"figma-link-reader 取 token 失败（{type(error).__name__}）") from None
-        if token:
-            return token
-    raise UxError("没有 Figma token：设置环境变量 FIGMA_TOKEN，或在 skill_libraries 里配置含 figma-link-reader 的技能库")
-
-
 READ = {}  # {界面文件: 读进来时的内容}；写回之前比对，中间被别人改过就不写
 
 
-def fetch(key, token):
-    """请求一次整份文件，失败即停：Figma 对请求次数有限额，不自动重试。"""
-    request = Request(f"https://api.figma.com/v1/files/{key}")
-    request.add_unredirected_header("X-Figma-Token", token)
+def fetch(key, home):
+    """取一次整份文件；失败即停，原来的缓存不动。"""
     try:
-        with urlopen(request, timeout=100) as response:
-            data = response.read(MAX_BYTES + 1)
-    except HTTPError as error:
-        hint = {403: "没有权限或 token 失效", 404: "文件不存在或没有权限", 429: "请求次数超限，稍后再试"}
-        raise UxError(f"Figma 返回 HTTP {error.code}：{hint.get(error.code, '取稿失败')}") from None
-    except (URLError, OSError):
-        raise UxError("Figma 网络请求失败") from None
-    if len(data) > MAX_BYTES:
-        raise UxError("稿子超过 300MB，没有保存")
-    return data
+        with ux_figma.Figma(key, home) as figma:
+            return json.dumps(figma.document(), ensure_ascii=False).encode("utf-8")
+    except (ux_figma.FigmaError, KeyError) as error:
+        raise UxError(f"取稿失败：{error}") from None
 
 
-def load_file(key, cache, config, refresh=False):
+def load_file(key, cache, refresh=False):
     """返回 (稿子数据, 本次是否请求了 Figma)。"""
     path = cache / key / "file.json"
     fetched = refresh or not path.is_file()
-    data = fetch(key, load_token(config)) if fetched else path.read_bytes()
+    data = fetch(key, cache.parent) if fetched else path.read_bytes()
     try:
         value = json.loads(data)
         value["document"]["children"]
@@ -369,8 +337,7 @@ def run(root_arg, global_arg, link, refresh=False):
     key, node = parse_link(link)
     root, personal, global_config = workspace.paths(root_arg, global_arg)
     workspace.require_initialized(root)
-    config = workspace.load_config(root_arg, global_arg)
-    data, fetched = load_file(key, global_config.parent / "figma-cache", config, refresh)
+    data, fetched = load_file(key, global_config.parent / "figma-cache", refresh)
     pages, warnings = parse_file(data)
     by_name = {name.strip().upper(): boards for name, boards in pages.items()}
     pc, ht = by_name.get("PC", []), by_name.get("HT", [])
@@ -405,7 +372,7 @@ def main(argv=None):
     parser.add_argument("--root", default=".")
     parser.add_argument("--global-config", default=str(Path.home() / workspace.DIRECTORY / "config.json"))
     parser.add_argument("--link", required=True, help="Figma 链接；带不带 node-id 都处理整份文件")
-    parser.add_argument("--refresh", action="store_true", help="稿子更新后重新取（占一次 Figma 请求额度）")
+    parser.add_argument("--refresh", action="store_true", help="稿子更新后重新取")
     args = parser.parse_args(argv)
     try:
         result = run(args.root, args.global_config, args.link, args.refresh)

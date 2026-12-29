@@ -1,9 +1,7 @@
 """ux_split：用虚构稿子测拆分、对照和取稿；不访问网络。"""
-import io
 import json
 from pathlib import Path
 import sys
-from urllib.error import HTTPError
 
 import pytest
 
@@ -118,19 +116,32 @@ def project(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(workspace, "require_initialized", lambda root: None)
     monkeypatch.setattr(workspace, "load_config", lambda *a: {})
-    monkeypatch.setenv("FIGMA_TOKEN", "secret-token")
     return root, home / "config.json"
+
+
+def fake_figma(monkeypatch, document):
+    calls = []
+
+    class Figma:
+        def __init__(self, key, home):
+            calls.append((key, home))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def document(self):
+            return document()
+    monkeypatch.setattr(u.ux_figma, "Figma", Figma)
+    return calls
 
 
 def test_run_requests_once_then_uses_cache(project, monkeypatch, capsys):
     root, config = project
-    calls = []
-
-    def fake(request, timeout):
-        calls.append(request)
-        board = comp(heading("商店", "复用", "复用拼接"), text("点击|购买"))
-        return io.BytesIO(json.dumps(document(PC=[board], HT=[board])).encode())
-    monkeypatch.setattr(u, "urlopen", fake)
+    board = comp(heading("商店", "复用", "复用拼接"), text("点击|购买"))
+    calls = fake_figma(monkeypatch, lambda: document(PC=[board], HT=[board]))
     args = ["--root", str(root), "--global-config", str(config), "--link", LINK]
     assert u.main(args) == 0
     first = json.loads(capsys.readouterr().out)
@@ -139,22 +150,21 @@ def test_run_requests_once_then_uses_cache(project, monkeypatch, capsys):
     report = Path(first["report"]).read_text(encoding="utf-8")
     assert "标签写了复用，说明没写" in report and "点击\\|购买" in report and "初稿文字" not in report
     assert u.main(args) == 0 and not json.loads(capsys.readouterr().out)["requested_figma"]
-    assert len(calls) == 1
+    assert calls == [("KEY1", config.parent)]
     assert u.main(args + ["--refresh"]) == 0 and len(calls) == 2
 
 
-def test_failed_refresh_keeps_cache_and_hides_token(project, monkeypatch, capsys):
+def test_failed_refresh_keeps_cache(project, monkeypatch, capsys):
     root, config = project
     cached = config.parent / "figma-cache" / "KEY1" / "file.json"
     cached.parent.mkdir(parents=True)
     cached.write_text("{}", encoding="utf-8")
 
-    def fake(request, timeout):
-        raise HTTPError(request.full_url, 429, "secret-token", {}, None)
-    monkeypatch.setattr(u, "urlopen", fake)
+    def broken():
+        raise u.ux_figma.FigmaError("没有登录 Figma")
+    fake_figma(monkeypatch, broken)
     assert u.main(["--root", str(root), "--global-config", str(config), "--link", LINK, "--refresh"]) == 1
-    out = capsys.readouterr().out
-    assert "429" in out and "secret-token" not in out and cached.read_text(encoding="utf-8") == "{}"
+    assert "没有登录" in capsys.readouterr().out and cached.read_text(encoding="utf-8") == "{}"
 
 
 @pytest.mark.parametrize("label", ["复用", "新增"])

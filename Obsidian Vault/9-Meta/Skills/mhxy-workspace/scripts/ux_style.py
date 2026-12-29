@@ -12,21 +12,19 @@
 """
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept as accept  # noqa: E402
 import ux_driven  # noqa: E402
 import ux_effect  # noqa: E402
+import ux_figma  # noqa: E402
 import tcp_view  # noqa: E402
 import ux_preview  # noqa: E402
 import ux_split as ux  # noqa: E402
@@ -279,7 +277,7 @@ class Pictures:
         container = "wzife_ht" if page == "HT" else "wzife"
         bases = [root.parent / "_test", Path(RESOURCE_ROOT)]
         self.folders = [b / c for b in bases for c in dict.fromkeys((container, "wzife"))]
-        self.frames, self.boards, self.core, self.image, self.failed, self.unsure = {}, {}, None, None, False, ""
+        self.frames, self.boards, self.core, self.image, self.failed, self.gone, self.unsure = {}, {}, None, None, False, set(), ""
         try:
             from PIL import Image
             self.image = Image
@@ -297,38 +295,26 @@ class Pictures:
             self.core.close()
 
     def download(self, items):
-        """补齐用到的稿子原图；地址清单整份稿子只请求一次。"""
+        """补齐用到的稿子原图；缺的才取，取过一次还缺的不再取。"""
         if not self.core or self.failed:
             return
-        folder, listing = self.cache / "fills", self.cache / "fills.json"
+        folder = self.cache / "fills"
         refs = {ref for i in items if i["kind"] == "image" for ref in self.refs(i["node"])[1]}
-        missing = [ref for ref in refs if not (folder / f"{ref}.png").is_file()]
+        missing = sorted(ref for ref in refs - self.gone if not (folder / f"{ref}.png").is_file())
         if not missing:
             return
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            urls = json.loads(listing.read_bytes())["meta"]["images"] if listing.is_file() else {}
-            if any(ref not in urls for ref in missing):
-                request = Request(f"https://api.figma.com/v1/files/{self.key}/images")
-                request.add_unredirected_header("X-Figma-Token", ux.load_token(self.config))
-                with urlopen(request, timeout=60) as response:
-                    data = response.read()
-                urls = json.loads(data)["meta"]["images"]
-                workspace.atomic_write(listing, data)
-
-            def fetch(ref):
-                with urlopen(Request(urls[ref]), timeout=60) as response:
-                    workspace.atomic_write(folder / f"{ref}.png", response.read())
-            with ThreadPoolExecutor(8) as pool:
-                list(pool.map(fetch, [ref for ref in missing if urls.get(ref)]))
-            if left := sum(not urls.get(ref) for ref in missing):
-                self.lack(f"Figma 没给 {left} 张图的地址")
-        except (HTTPError, URLError, OSError, ValueError, KeyError, ux.UxError) as error:
-            reason = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
-            if isinstance(error, HTTPError) and error.code == 403 and listing.is_file():
-                listing.unlink()  # 图片地址会过期，下次重新取清单
-            self.failed = True  # 令牌或地址有问题时再请求也一样，这次不再试
-            self.lack(reason + ("，Figma 令牌失效" if reason in ("HTTP 401", "HTTP 403") else ""))
+            with ux_figma.Figma(self.key, self.cache.parent.parent) as figma:
+                found = figma.fills(missing)
+            for ref, data in found.items():
+                workspace.atomic_write(folder / f"{ref}.png", data)
+            if left := set(missing) - found.keys():
+                self.gone |= left
+                self.lack(f"稿子里找不到 {len(left)} 张图，可能稿子更新过")
+        except (ux_figma.FigmaError, OSError) as error:
+            self.failed = True  # 再开一次浏览器结果也一样，这次不再试
+            self.lack(str(error))
 
     def lack(self, reason):
         self.unsure = f"稿子原图没取全（{reason}）"
@@ -1040,7 +1026,7 @@ def run(args):
     cache = global_config.parent / "figma-cache" / key
     if not (cache / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data, _ = ux.load_file(key, cache.parent, {})
+    data, _ = ux.load_file(key, cache.parent)
     boards, nodes = accept.select_page(data, args.page)
     page, folder = args.page.strip().upper(), personal / "figma" / key
     source = folder / f"样式-{page}.json"

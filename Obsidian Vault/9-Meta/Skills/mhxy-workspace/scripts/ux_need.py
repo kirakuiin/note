@@ -150,7 +150,7 @@ def load_boards(root_arg, global_arg, link, page):
     cache = global_config.parent / "figma-cache"
     if not (cache / key / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data = ux.load_file(key, cache, {})[0]
+    data = ux.load_file(key, cache)[0]
     same = [t for b in accept.select_page(data, "PC")[0].values() for t in ux.lines(b)] if page == "HT" else []
     return key, personal / "figma" / key, accept.select_page(data, page)[0], same
 

@@ -1,6 +1,6 @@
 # 拆 UX 交互稿
 
-拿到 Figma 交互稿链接后，先用脚本拆出界面清单、复用来源和 PC／HT 对照，再讨论怎么做。不要用 Figma MCP 或逐个节点请求来读整份稿子：次数有限额，也费 token。
+拿到 Figma 交互稿链接后，先用脚本拆出界面清单、复用来源和 PC／HT 对照，再讨论怎么做。不要用 Figma MCP 或逐个节点请求来读整份稿子：次数有限额，也费 token。脚本从用户登录过的浏览器里取，不用令牌：自动开关，约占 2 GB 内存。
 
 ## 流程
 
@@ -10,7 +10,7 @@
    python "<skill>/scripts/ux_split.py" --root "<项目>" --link "<Figma 链接>"
    ```
 
-   - 每份稿子只请求一次，缓存在 `~/.mhxy-workspace/figma-cache/`。用户说稿子更新了才加 `--refresh`。失败就停下告诉用户，不重试。
+   - 每份稿子只取一次（约 3 分钟，放后台），缓存在 `~/.mhxy-workspace/figma-cache/`。用户说稿子更新了才加 `--refresh`。失败就停下告诉用户，不重试；报没有登录时运行 `ux_figma.py login --link <链接>`，请用户在弹出的窗口里登录。
    - 结果在 `<项目>/.mhxy-workspace/figma/<文件 key>/`：`稿子拆分.md` 给人和 AI 看，`稿子拆分.json` 给脚本用（界面示意里的文字只在 `ui_texts` 里）。重跑会覆盖，自己的结论写到同目录的其他文件。
 2. **看 `warnings` 和 `look_at_pictures`**：脚本没认出来的地方，对照稿子处理；没见过的职能标签先问用户。GUI、VX 的内容已剔除。`look_at_pictures` 列出的画板说明区有贴图，规则表和提示文字可能画在图里，脚本读不出，用 `ux_accept.py images` 导出画面逐张看（用法见 `ux-accept.md`）。
 3. **确认从哪里起步**，见下节。

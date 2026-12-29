@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import sys
-from urllib.error import HTTPError
 
 import pytest
 
@@ -79,29 +78,34 @@ def test_images_requests_once_and_again_after_refresh(draft, monkeypatch, capsys
     _, run, cache, _, board = draft
     calls = []
 
-    def fake(request, timeout):
-        calls.append(request)
-        if "api.figma.com" in request.full_url:
-            return io.BytesIO(json.dumps({"images": {board["id"]: "https://img.test/a.png"}}).encode())
-        assert not request.unredirected_hdrs  # token 不发给图片服务器
-        return io.BytesIO(b"image")
-    monkeypatch.setattr(a, "urlopen", fake)
-    assert run("images") == 0 and output(capsys)["requested_figma"] and len(calls) == 2
-    assert run("images") == 0 and not output(capsys)["requested_figma"] and len(calls) == 2
+    class Figma:
+        def __init__(self, key, home):
+            assert home == cache.parent.parent
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def boards(self, ids, scale):
+            calls.append(ids)
+            return {i: b"image" for i in ids}
+    monkeypatch.setattr(a.ux_figma, "Figma", Figma)
+    assert run("images") == 0 and output(capsys)["requested_figma"] and calls == [[board["id"]]]
+    assert run("images") == 0 and not output(capsys)["requested_figma"] and len(calls) == 1
     os.utime(a.picture_path(cache, board["id"]), (1, 1))  # 稿子比图新：重新导出
     assert run("build") == 1 and "images" in output(capsys)["error"]
-    assert run("images") == 0 and len(calls) == 4
+    assert run("images") == 0 and len(calls) == 2
 
 
-def test_images_failure_hides_token(draft, monkeypatch, capsys):
+def test_images_failure_is_reported(draft, monkeypatch, capsys):
     _, run, *_ = draft
 
-    def fake(request, timeout):
-        raise HTTPError(request.full_url, 429, "secret-token", {}, None)
-    monkeypatch.setattr(a, "urlopen", fake)
-    assert run("images") == 1
-    out = capsys.readouterr().out
-    assert "429" in out and "secret-token" not in out
+    def broken(key, home):
+        raise a.ux_figma.FigmaError("没有登录 Figma")
+    monkeypatch.setattr(a.ux_figma, "Figma", broken)
+    assert run("images") == 1 and "没有登录" in capsys.readouterr().out
 
 
 def test_build_lock_and_summary(draft, capsys):

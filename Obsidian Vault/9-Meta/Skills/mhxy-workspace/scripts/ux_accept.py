@@ -16,13 +16,11 @@ from pathlib import Path
 import re
 import shutil
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_effect  # noqa: E402
+import ux_figma  # noqa: E402
 import ux_split as ux  # noqa: E402
 import workspace  # noqa: E402
 
@@ -80,23 +78,14 @@ def has_picture(folder, board_id, data):
     return path.is_file() and path.stat().st_mtime >= modified
 
 
-def export_images(key, ids, folder, token):
-    """一次请求导出全部缺少的画板图；失败即停，不重试。"""
-    query = urlencode({"ids": ",".join(ids), "scale": SCALE, "format": "png"})
-    request = Request(f"https://api.figma.com/v1/images/{key}?{query}")
-    request.add_unredirected_header("X-Figma-Token", token)
+def export_images(key, ids, folder):
+    """导出全部缺少的画板图；失败即停。"""
     try:
-        with urlopen(request, timeout=100) as response:
-            urls = json.loads(response.read()).get("images") or {}
-        for board_id in ids:
-            if not urls.get(board_id):
-                raise ux.UxError(f"Figma 没有导出画板 {board_id}")
-            with urlopen(Request(urls[board_id]), timeout=100) as response:
-                workspace.atomic_write(picture_path(folder, board_id), response.read())
-    except HTTPError as error:
-        raise ux.UxError(f"导图失败：HTTP {error.code}" + ("，请求次数超限，稍后再试" if error.code == 429 else "")) from None
-    except (URLError, OSError, ValueError):
-        raise ux.UxError("导图失败：网络或返回数据有问题") from None
+        with ux_figma.Figma(key, folder.parent.parent) as figma:
+            for board_id, data in figma.boards(ids, SCALE).items():
+                workspace.atomic_write(picture_path(folder, board_id), data)
+    except ux_figma.FigmaError as error:
+        raise ux.UxError(f"导图失败：{error}") from None
 
 
 # ---------- 核对 ----------
@@ -317,14 +306,14 @@ def run(args):
     cache = global_config.parent / "figma-cache" / key
     if not (cache / "file.json").is_file():
         raise ux.UxError("还没拆稿，先运行 ux_split.py")
-    data, _ = ux.load_file(key, cache.parent, {})
+    data, _ = ux.load_file(key, cache.parent)
     boards, nodes = select_page(data, args.page)
     page = args.page.strip().upper()
     folder = personal / "figma" / key
     if args.action == "images":
         missing = [b for b in boards if not has_picture(cache, b, data)]
         if missing:
-            export_images(key, missing, cache, ux.load_token(workspace.load_config(args.root, args.global_config)))
+            export_images(key, missing, cache)
         return {"requested_figma": bool(missing), "images": {ux.names(b): str(picture_path(cache, i)) for i, b in boards.items()}}
     source = folder / f"验收-{page}.json"
     if not source.is_file():

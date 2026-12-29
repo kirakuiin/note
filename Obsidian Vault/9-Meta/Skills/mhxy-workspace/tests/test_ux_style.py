@@ -1,5 +1,4 @@
 """ux_style：用虚构稿子和 prefab 测样式比对；不访问网络，不改 prefab。"""
-import io
 import json
 from pathlib import Path
 import sys
@@ -208,32 +207,40 @@ def test_pictures_compare_pixels(tmp_path, monkeypatch):
     assert pictures.same(board, whole, ["none.tcp"]) is None
 
 
-def test_download_requests_listing_once(tmp_path, monkeypatch):
-    calls = []
+def test_download_takes_only_missing(tmp_path, monkeypatch):
+    calls, broken = [], []
 
-    def fake(request, timeout):
-        calls.append(request.full_url)
-        if "api.figma.com" in request.full_url:
-            return io.BytesIO(json.dumps({"meta": {"images": {"r1": "https://img.test/1", "r2": "https://img.test/2"}}}).encode())
-        assert not request.unredirected_hdrs  # token 不发给图片服务器
-        return io.BytesIO(b"png")
-    monkeypatch.setattr(s, "urlopen", fake)
-    monkeypatch.setenv("FIGMA_TOKEN", "secret-token")
+    class Figma:
+        def __init__(self, key, home):
+            if broken:
+                raise s.ux_figma.FigmaError("没有登录 Figma")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def fills(self, refs):
+            calls.append(refs)
+            return {ref: b"png" for ref in refs if ref != "gone"}
+    monkeypatch.setattr(s.ux_figma, "Figma", Figma)
     warnings = []
     pictures = s.Pictures("KEY1", tmp_path, "PC", tmp_path / "项目", {}, warnings)
     pictures.close()
-    pictures.core, before = object(), len(warnings)
-    items = [{"kind": "image", "node": node("RECTANGLE", "x", fills=[{"type": "IMAGE", "imageRef": ref}])} for ref in ("r1", "r2")]
-    pictures.download(items[:1])
-    pictures.download(items)
-    pictures.download(items)
-    assert [c for c in calls if "api.figma.com" in c] == calls[:1] and len(calls) == 3
+    pictures.core, pictures.unsure, before = object(), "", len(warnings)
 
-    def broken(request, timeout):
-        raise s.HTTPError(request.full_url, 429, "secret-token", {}, None)
-    monkeypatch.setattr(s, "urlopen", broken)
-    pictures.download([{"kind": "image", "node": node("RECTANGLE", "x", fills=[{"type": "IMAGE", "imageRef": "r3"}])}])
-    assert len(warnings) == before + 1 and "429" in warnings[-1] and "secret-token" not in warnings[-1]
+    def items(*refs):
+        return [{"kind": "image", "node": node("RECTANGLE", "x", fills=[{"type": "IMAGE", "imageRef": ref}])} for ref in refs]
+    pictures.download(items("r1"))
+    pictures.download(items("r1", "r2"))
+    assert calls == [["r1"], ["r2"]] and not pictures.unsure and (tmp_path / "fills" / "r2.png").read_bytes() == b"png"
+    pictures.download(items("gone"))
+    pictures.download(items("gone"))  # 稿子里没有的不反复开浏览器
+    assert len(calls) == 3 and "1 张" in pictures.unsure
+    broken.append(True)
+    pictures.download(items("r3"))
+    assert len(warnings) == before + 2 and "没有登录" in warnings[-1] and pictures.failed
 
 
 def test_missing_prefab_is_an_error(setup, capsys):
