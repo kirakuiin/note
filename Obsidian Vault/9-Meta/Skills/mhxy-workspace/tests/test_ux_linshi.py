@@ -52,29 +52,25 @@ def test_lists_controls_and_state_pictures(work):
     assert l.usages(work[1]) == {OLD: {"1x_Dialog_A_UI.mhprefab": ["Plate"]}, "x/linshi/s.tcp": {"1x_Dialog_B_UI.mhprefab": ["States"]}}
 
 
-def test_check_and_commit_only_let_registered_ones_pass(work, monkeypatch):
+def test_check_and_commit_only_remind(work, monkeypatch):
     root, folder = work
-    files = sorted(folder.glob("*.mhprefab"))
-    assert any(OLD in t for t in p.check(folder)["problems"])
-    assert len(p.linshi_split(folder, files, root)[0]) == 1
-    note(root, waiting={"wzife/" + OLD: "GUI 小王"})
-    wrong, noted = p.linshi_split(folder, files, root)
-    assert not wrong and "GUI 小王" in noted[0]
+    checked = p.check(folder)
+    assert not any(OLD in t for t in checked["problems"]) and any(OLD in t for t in checked["notes"])
     monkeypatch.setattr(ux_sync, "on_server", lambda *_: {})
     monkeypatch.setattr(ux_sync, "changes", lambda _: ({}, []))
     monkeypatch.setattr(ux_sync.ux_editor, "call", lambda *a, **k: "[]")
-    assert ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)["ok"]
-    note(root)
-    assert not ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)["ok"]
+    result = ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)
+    assert result["ok"] and any(OLD in t for t in result["notes"])
+    note(root, keep={"wzife/" + OLD: "界面负责人确认"})
+    assert not any(OLD in t for t in ux_sync.prepare(folder, "https://h/_test", "me", "a", False, root)["notes"])
 
 
-def test_test_request_blocks_waiting_ones_and_old_copies(work):
+def test_test_request_blocks_temporary_ones_and_old_copies(work):
     root, folder = work
     assert l.gate(root)[1] and not l.gate(root)[0]  # 没登记工程只提示
     figma = root / ".mhxy-workspace/figma/k"
     figma.mkdir(parents=True)
     (figma / "样式-PC.json").write_text(json.dumps({"dir": str(folder)}), encoding="utf-8")
-    note(root, waiting={OLD: "等图"})
     assert len(l.gate(root)[0]) == 1
     assert testreport.linshi_gate(root, [])[0]
     write(folder / "1x_Dialog_A_UI.mhprefab", NEW)
@@ -208,3 +204,57 @@ def test_refill_only_touches_cleared_editor_grids(work, monkeypatch):
     p.refill(folder, root, apply=True)
     before["objects"][2]["GridOffset"] = {"left": 5, "top": 7, "right": 6, "bottom": 8}
     assert json.loads(file.read_text(encoding="utf-8")) == before
+
+
+def test_add_puts_pictures_in_linshi(work, monkeypatch):
+    image = pytest.importorskip("PIL.Image")
+    root, folder = work
+    small, big = root.parent / "icon.png", root.parent / "page.png"
+    image.new("RGBA", (30, 30), (1, 2, 3, 255)).save(small)
+    image.new("RGBA", (400, 300), (1, 2, 3, 255)).save(big)
+    monkeypatch.setattr(l, "CONVERTER", small)
+    monkeypatch.setattr(l.subprocess, "run", lambda command, **_: Path(command[3]).write_bytes(b"TP"))
+    result = l.add(folder, "pet_train", [small, big])
+    assert result["added"] == {"icon.png": "linshi/pet_train/icon.tcp", "page.png": "linshi/pet_train/page.tcp"}
+    assert (folder / "_test_pc/wzife/linshi/pet_train/icon.tcp").is_file()
+    assert len(result["notes"]) == 1 and "page.png" in result["notes"][0]  # 大图提醒先用通用底板拼
+    monkeypatch.setattr(l.subprocess, "run", lambda *_, **__: None)
+    with pytest.raises(l.ux.UxError):  # 没转出来不能拿旧的充数
+        l.add(folder, "pet_train", [small])
+    for name, files in (("宠物", [small]), ("../x", [small]), ("a", [root / "none.png"])):
+        with pytest.raises(l.ux.UxError):
+            l.add(folder, name, files)
+
+
+def test_suggests_same_use_when_looks_differ():
+    image = pytest.importorskip("PIL.Image")
+
+    def solid(size, color):
+        return image.new("RGBA", size, (*color, 255))
+    line = {"x/线.tcp": ([solid((180, 1), (0, 0, 0))], (70, 60, 0, 0)), "x/竖线.tcp": ([solid((1, 180), (9, 9, 9))], (0, 0, 70, 60)),
+            "x/底.tcp": ([solid((40, 40), (9, 9, 9))], (5, 5, 5, 5))}
+    assert l.by_use([solid((204, 2), (200, 200, 220))], line) == ["x/线.tcp"]
+    tabs = {"x/近.tcp": ([solid((22, 45), (150, 30, 40))] * 5, (0, 0, 5, 6)), "x/远.tcp": ([solid((22, 45), (0, 200, 0))] * 5, (0, 0, 5, 6)),
+            "x/少帧.tcp": ([solid((23, 49), (130, 10, 50))], None)}
+    assert l.by_use([solid((23, 49), (130, 10, 50))] * 5, tabs) == ["x/近.tcp", "x/远.tcp"]
+    assert l.by_use([solid((60, 60), (1, 1, 1))], tabs) == []  # 单帧普通图不猜
+
+
+def test_splits_big_picture_into_plates():
+    image = pytest.importorskip("PIL.Image")
+
+    def plate(size, color):
+        result = image.new("RGBA", size, (20, 20, 20, 255))
+        result.paste((*color, 255), (2, 2, size[0] - 2, size[1] - 2))
+        return result
+    big = image.new("RGBA", (300, 200), (0, 0, 0, 0))
+    big.paste(plate((120, 200), (180, 180, 220)), (0, 0))
+    big.paste(plate((160, 90), (90, 90, 140)), (140, 0))
+    drawn = plate((160, 90), (180, 180, 220))
+    drawn.paste((255, 0, 0, 255), (40, 30, 120, 60))  # 底板中间画着别的东西
+    big.paste(drawn, (140, 110))
+    plates = {"浅": (plate((30, 30), (180, 180, 220)), (5, 5, 5, 5)), "深": (plate((30, 30), (90, 90, 140)), (5, 5, 5, 5))}
+    assert l.parts(big, plates) == [
+        {"box": [0, 0, 120, 200], "same": ["浅"], "plate": []},
+        {"box": [140, 0, 160, 90], "same": ["深"], "plate": []},
+        {"box": [140, 110, 160, 90], "same": [], "plate": ["浅"]}]

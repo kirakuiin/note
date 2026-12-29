@@ -143,7 +143,7 @@ def prepare(folder, url, who, notify, apply, root=None):
     missing = [n for n, data in on_server(url, list(pictures(folder)[0])).items() if data is None]
     link = config_url(url)
     new, changed = settings(folder, link, missing, who, notify)
-    problems, notes = ux_prefab.linshi_split(folder, sorted(folder.glob("*.mhprefab")), root)
+    problems, notes = [], ux_prefab.linshi_left(sorted(folder.glob("*.mhprefab")), root)
     todo, newer = changes(folder)
     if newer:
         problems.append(f"服务器上有更新，先 svn update 工程目录再继续：{'、'.join(newer)}")

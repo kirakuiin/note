@@ -155,7 +155,7 @@ def copy(sources, target, renames, page):
 
 # ---------- 临时图 ----------
 
-LINSHI = "待出图.json"  # 个人目录里的登记，格式和含义见 ux_linshi.py
+LINSHI = "临时图.json"  # 个人目录里的登记，格式见 ux_linshi.py
 
 
 def is_linshi(name):
@@ -195,28 +195,21 @@ def linshi(data):
     return {name: [w or "根节点" for w in where] for name, where in found.items()}
 
 
-def linshi_notes(root):
-    """登记过的临时图：waiting 等 GUI 出图，keep 是负责人确认可以保留的。"""
+def linshi_keep(root):
+    """界面负责人确认可以一直留着的临时图：{图: 谁确认的}。"""
     path = Path(root) / workspace.DIRECTORY / LINSHI
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-        return {k: {n.removeprefix("wzife/"): str(v) for n, v in (data.get(k) or {}).items()} for k in ("waiting", "keep")}
+        return {n.removeprefix("wzife/"): str(v) for n, v in (data.get("keep") or {}).items()}
     except (ValueError, AttributeError):
         raise ux.UxError(f"{path} 不是能识别的登记文件") from None
 
 
-def linshi_split(folder, files, root):
-    """要处理的临时图，和登记过、先放行的：两组说明。"""
-    known, wrong, noted = linshi_notes(root) if root else {"waiting": {}, "keep": {}}, [], []
-    for path in files:
-        for name, where in linshi(json.loads(path.read_text(encoding="utf-8-sig"))).items():
-            why = known["waiting"].get(name) or known["keep"].get(name)
-            text = f"{path.name}：{'、'.join(where)} 用的是临时图 {name}"
-            if why:
-                noted.append(f"{text}（已登记：{why}）")
-            else:
-                wrong.append(f"{text}；用 ux_linshi.py match 找正式图换掉")
-    return wrong, noted
+def linshi_left(files, root):
+    """还没换掉的临时图，只提醒：GUI 的图常常来得晚，开发、提交工程都不拦，提测时才拦（ux_linshi.gate）。"""
+    keep = linshi_keep(root) if root else {}
+    return [f"{path.name}：{'、'.join(where)} 用的是临时图 {name}，提测前要换成正式图"
+            for path in files for name, where in linshi(json.loads(path.read_text(encoding="utf-8-sig"))).items() if name not in keep]
 
 
 # ---------- check ----------
@@ -433,9 +426,7 @@ def check(folder, only=(), pc=None, root=None):
                 wrong.append(f"PC 没有对应的 {stem}")
         problems += [f"{path.name}：{w}" for w in wrong]
     notes = [f"找不到图，没查尺寸：{n}" for n in dict.fromkeys(lost)] if root else ["没查图片尺寸：要加 --root <项目>"]
-    wrong, noted = linshi_split(folder, files, root)
-    problems += wrong
-    notes += noted + extra
+    notes += linshi_left(files, root) + extra
     return {"ok": not problems, "files": len(files), "problems": problems, "notes": notes}
 
 
