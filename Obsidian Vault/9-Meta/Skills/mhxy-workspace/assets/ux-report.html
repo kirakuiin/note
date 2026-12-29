@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>界面验收报告</title>
+<style>
+:root{--bg:#f4f5f6;--card:#fff;--ink:#1f2328;--dim:#5f6872;--line:#d9dde1;--on:#0b63c5;--bad:#c4321f}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Microsoft YaHei",sans-serif;display:grid;grid-template-columns:270px minmax(0,1fr);height:100vh}
+nav{background:var(--card);border-right:1px solid var(--line);overflow:auto;padding:16px 10px}h1{font-size:17px;margin:0 6px}nav p{color:var(--dim);margin:2px 6px 12px;font-size:12px;overflow-wrap:anywhere}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:3px 11px;cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid var(--on);outline-offset:1px}
+nav button{display:block;width:100%;text-align:left;border-color:transparent;padding:7px 8px;overflow-wrap:anywhere}nav button small{display:block;color:var(--dim)}nav button[aria-current=true]{background:#e7f0fb;border-color:#b5d1f1}
+button[aria-pressed=true]{background:var(--on);border-color:var(--on);color:#fff}main{overflow:auto;padding:18px 22px}h2{font-size:18px;margin:0}h3{font-size:15px;margin:22px 0 6px}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}.bar label{margin-left:6px}.hint{color:var(--dim);font-size:13px}.bad{color:var(--bad)}
+.wrap{overflow:auto;background:#23272b;border-radius:8px;padding:14px}.stage{position:relative;margin:auto}.stage img{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
+.pair{display:flex;gap:12px;width:max-content;margin:auto}.pair img{display:block}.box{position:absolute;border:2px solid #ff4a36;pointer-events:none}.box.low{visibility:hidden}.box.hot{visibility:visible;border-color:#ffe04a;box-shadow:0 0 0 2px #000}
+.line{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}table{border-collapse:collapse;width:100%;background:var(--card)}td,th{border:1px solid var(--line);padding:5px 9px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+th{font-weight:600;background:#eef0f2}tr[data-i]{cursor:pointer}tr[data-i]:hover{background:#f1f6fc}summary{cursor:pointer;margin:18px 0 8px;color:var(--dim)}ul{margin:4px 0;padding-left:20px}
+@media(max-width:800px){body{display:block;height:auto}nav{border:0}}
+</style></head><body><nav><h1>界面验收报告</h1><p id="sub"></p><div id="list"></div></nav><main id="main"></main>
+<script type="application/json" id="data">__DATA__</script><script>
+const D=JSON.parse(document.getElementById("data").textContent),$=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
+const main=document.getElementById("main"),list=document.getElementById("list");let at=-1,mode="滑动",boxes=true,cut=50;
+document.getElementById("sub").textContent=`${D.project} · ${D.page}`;
+const table=(head,rows)=>$("table",{},$("thead",{},$("tr",{},...head.map(h=>$("th",{textContent:h})))),$("tbody",{},...rows));
+const row=cells=>$("tr",{},...cells.map(c=>$("td",{textContent:c??""}))),lines=a=>$("ul",{},...a.map(t=>$("li",{textContent:t})));
+function menu(){list.replaceChildren(...[-1,...D.items.keys()].map(i=>{const x=D.items[i],b=$("button",{textContent:x?x.title:"总览",onclick:()=>{at=i;draw()}});b.setAttribute("aria-current",i===at);
+ if(x){const w=x.controls.filter(c=>c.changed).length,m=x.controls.filter(c=>c.moved&&!c.changed).length;b.append($("small",{className:w?"bad":"",textContent:[w&&`改动 ${w}`,x.open.length&&`差异 ${x.open.length}`,m&&`错开 ${m}`].filter(Boolean).join("，")||"没发现改动或错开"}))}return b}))}
+function overview(){const open=D.items.reduce((n,x)=>n+x.open.length,0),out=[$("h2",{textContent:"总览"}),$("p",{textContent:`对照了 ${D.items.length} 组画面，还有 ${open} 处差异没定论。`})];
+ if(D.changed.length)out.push($("h3",{textContent:`和上次确认过的样子不同（${D.changed.length}）`}),table(["界面","控件","情况"],D.changed.map(c=>row([c.ui,c.control,c.moved?`挪了 右 ${c.moved[0]}、下 ${c.moved[1]} 像素`:"样子变了"]))));
+ if(D.uncompared.length)out.push($("h3",{textContent:`没和稿子比过的界面（${D.uncompared.length}）`}),lines(D.uncompared));
+ if(D.missing.length)out.push($("h3",{textContent:"没比成的"}),lines(D.missing));
+ const s=Object.entries(D.sources);if(s.length)out.push($("h3",{textContent:"用图来源"}),table(["来源","张数"],s.map(([k,v])=>row([k,v.count]))));
+ const t=(D.sources["临时图"]||{names:[]}).names;if(t.length)out.push($("h3",{className:"bad",textContent:"提测前要换掉的临时图"}),lines(t));return out}
+function stage(x){const [w,h]=x.size,img=(s,a)=>$("img",{src:s,alt:a,width:w,height:h});
+ if(mode==="并排")return $("div",{className:"pair"},img(x.draft,"稿子"),img(x.real,"现在"));
+ const s=$("div",{className:"stage"});s.style.cssText=`width:${w}px;height:${h}px`;
+ if(mode==="叠图")s.append(img(x.both,"双色叠图"));
+ else{const top=img(x.draft,"稿子");s.append(img(x.real,"现在"),top);
+  if(mode==="滑动"){const l=$("div",{className:"line"}),set=()=>{top.style.clipPath=`inset(0 ${100-cut}% 0 0)`;l.style.left=cut+"%"};s.append(l);set();s.onpointermove=e=>{const r=s.getBoundingClientRect();cut=Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100));set()}}
+  else top.style.opacity=.5}
+ if(boxes)x.controls.forEach((c,i)=>{const b=$("div",{className:c.changed||c.moved?"box":"box low"});b.dataset.b=i;b.style.cssText=`left:${c.rect[0]}px;top:${c.rect[1]}px;width:${c.rect[2]}px;height:${c.rect[3]}px`;s.append(b)});return s}
+const TIP={滑动:"左边是稿子，右边是现在的界面，移动鼠标左右看。",叠图:"蓝色是稿子才有的，红色是现在才有的，灰色是对上的。",半透明:"稿子半透明盖在现在的界面上。",并排:"左边是稿子，右边是现在的界面。"};
+function one(x){const bar=$("div",{className:"bar"},...Object.keys(TIP).map(m=>{const b=$("button",{textContent:m,onclick:()=>{mode=m;draw()}});b.setAttribute("aria-pressed",m===mode);return b}),
+  $("label",{},$("input",{type:"checkbox",checked:boxes,onchange:e=>{boxes=e.target.checked;draw()}})," 框出改动和错开的"));
+ const out=[$("h2",{textContent:x.title}),$("div",{className:"hint",textContent:`和${x.against}比，${x.size.join("×")}`}),bar,$("div",{className:"wrap"},stage(x)),$("p",{className:"hint",textContent:TIP[mode]})];
+ if(x.open.length)out.push($("h3",{textContent:`没定论的差异（${x.open.length}）`}),table(["类型","控件","稿子","现在","说明"],x.open.map(o=>row([o.kind,o.name,o.draft,o.actual,o.note]))));
+ const part=low=>table(["控件","像稿子的程度","情况"],x.controls.flatMap((c,i)=>{if(low===!!(c.changed||c.moved))return [];const r=row([c.path,c.score,[c.changed&&"这次改动过",c.moved&&`错开 右 ${c.moved[0]}、下 ${c.moved[1]} 像素`].filter(Boolean).join("；")]);r.dataset.i=i;
+   const hot=v=>()=>main.querySelector(`[data-b="${i}"]`)?.classList.toggle("hot",v);r.onmouseenter=hot(true);r.onmouseleave=hot(false);return [r]}));
+ const n=x.controls.filter(c=>c.changed||c.moved).length,l=x.controls.length-n;
+ if(n)out.push($("h3",{textContent:`改动和错开的控件（${n}）`}),$("p",{className:"hint",textContent:"鼠标移到一行上，图里会标出来。"}),part(false));
+ if(l)out.push($("details",{},$("summary",{textContent:`另有 ${l} 个控件和稿子不太像，多半是示意内容或状态不同`}),part(true)));return out}
+function draw(){menu();main.replaceChildren(...(at<0?overview():one(D.items[at])))}
+onkeydown=e=>{const n=at+({ArrowDown:1,ArrowUp:-1}[e.key]||0);if(n!==at&&n>=-1&&n<D.items.length&&e.target.tagName!=="INPUT"){e.preventDefault();at=n;draw();main.scrollTop=0}};draw();
+</script></body></html>

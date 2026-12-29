@@ -4,6 +4,7 @@
 读工作区 figma/<稿子>/ 下的 样式-<页>.json（工程目录 dir、对应关系、已有结论）和 组合-<页>.json；截图放 图-<页>/预览。
 样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来。
 HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有。
+最后出验收报告（acceptance，说明见 ux_report.py）：changed 是样子和上次确认过的不同的控件，moved 是和稿子错开几像素的，都要看一眼，但不算没通过。
 退出码：0 没有要处理的；1 有问题，或有一步没跑成。
 """
 import argparse
@@ -18,6 +19,7 @@ import ux_accept  # noqa: E402
 import ux_code  # noqa: E402
 import ux_prefab  # noqa: E402
 import ux_preview  # noqa: E402
+import ux_report  # noqa: E402
 import ux_split as ux  # noqa: E402
 import ux_style  # noqa: E402
 import workspace  # noqa: E402
@@ -121,6 +123,12 @@ def run(args):
     result = summary(checked, preview, ux_style.run(args), config.get("known") or {},
                      uncompared(config["dir"], config, read("组合")))
     result["known"].update(settled)
+    try:
+        compared = ux_report.run(folder, page, uncompared=result["uncompared"])
+        result.update(acceptance=compared["report"], changed=compared["changed"], moved=compared["moved"])
+        result["notes"] += compared["not_compared"]
+    except (ux.UxError, ImportError, OSError, ValueError) as error:  # 报告出不来不影响自查结论
+        result["notes"].append(f"没出成验收报告：{error}")
     if drafted:  # 猜的对应关系没人看过，不能直接算通过
         result = {**result, "ok": False, "drafted": drafted}
         result["problems"].insert(0, f"样式-{page}.json 是自动写的初稿：核对 drafted 里的对应关系，missing 里稿子画了的补上，再跑一次")

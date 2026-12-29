@@ -901,6 +901,8 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
         reports.append({"prefab": title, "board_id": pair["board"], "real": f"图-{page}/预览/{shot_name(pair.get('ui') or title)}.png", "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
                         "items": len(draft), "matched": sum(1 for m in match(draft, controls) if m[1]), "skin": top.get("Filename"),
                         "skinned": skinned, "dynamic": dynamic, "found": found, "picture": picture})
+        reports[-1]["place"] = rect(window, ux.position(board))
+        reports[-1]["controls"] = [{"path": c["path"], "type": c["type"], "rect": c["rect"]} for c in controls if not c["hidden"]]
         windows.append((pair["board"], board, window, folder / f"图-{page}" / "预览" / f"{pair.get('ui') or title}.png"))
     first = {r["prefab"]: r for r in reversed(reports)}
     for name, report in first.items():
@@ -982,6 +984,13 @@ def run(args):
     warnings += [f"画板“{ux.names(b)}”没有对应的 prefab" for i, b in boards.items() if i not in used]
     warnings += [note] if (note := ux_effect.state(folder, page)) else []
     ids = {f["id"] for r in reports for f in r["found"]}
+    pictured = folder / f"图-{page}"
+    pictured.mkdir(parents=True, exist_ok=True)
+    workspace.atomic_write(pictured / "对照.json", json.dumps([  # 给 ux_report.py 打分、出验收报告用
+        {"title": r["prefab"], "board": r["board"], "board_id": r["board_id"], "draft": str(accept.picture_path(cache, r["board_id"])),
+         "board_width": (nodes[r["board_id"]].get("absoluteBoundingBox") or {}).get("width"), "place": r["place"], "shot": r["real"], "controls": r["controls"],
+         "open": [{"kind": f["kind"], "name": f["name"] or f["where"], "draft": f["draft"], "actual": f["actual"], "note": decisions.get(f["id"], {}).get("note", "")}
+                  for f in r["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]} for r in reports], ensure_ascii=False).encode("utf-8"))
     report = folder / f"样式-{page}.md"
     workspace.atomic_write(report, render(data.get("name", key), page, reports, decisions, warnings,
                                              beside_effect(reports, ux_effect.references(folder, page), folder)).encode("utf-8"))
