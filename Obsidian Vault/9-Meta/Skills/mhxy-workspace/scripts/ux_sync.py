@@ -3,6 +3,8 @@
 
     ux_sync.py prepare --root <项目> --dir <界面工程> [--apply]   提交前：该提交哪些文件，关联配置要改什么；--apply 只写配置文件
     ux_sync.py check   --root <项目> --dir <界面工程>             同步后：服务器上项目的 _test 和工程逐个对比
+    ux_sync.py update  --root <项目> --dir <界面工程> [--from <版本>]  拉取别人改的界面，对比前后会影响功能的地方：控件的增删、改名、
+                                                                 换层级、点击、显隐、状态；代码用到的算问题。给 --from 时不拉取，只和那个版本比
 
 关联靠工程里的 sync_config_for_uistaff.json：_test_svn 填项目 _test 的地址；active_sync_project 为 true 时，提交后系统整个
 工程同步一次，做完改回 false；is_auto 为 true 时以后每次提交自动同步。工程自带的图有的不会跟着同步（2026-12-28 实测，没过去的
@@ -22,6 +24,7 @@ from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ux_code  # noqa: E402
 import ux_editor  # noqa: E402
 import ux_prefab  # noqa: E402
 import ux_split as ux  # noqa: E402
@@ -188,11 +191,101 @@ def check(folder, url):
     return {"ok": not problems, "prefabs": len(prefabs), "pictures": len(wanted) - len(prefabs), "problems": problems, "notes": notes}
 
 
+# 改了会影响功能的字段：不填和 0 是一回事
+WORKING = {"Msg": "点击", "Hided": "隐藏", "RectClickEnable": "整块可点", "RectClickArea": "可点范围", "UIName": "引用的子面板", "CloseBtn": "关闭按钮"}
+
+
+def working(data):
+    """界面里会影响功能的东西：({控件路径: {字段: 值}}, {(控件路径, 状态名): {控件: 是否隐藏}})。路径用代码里的名字。"""
+    found, states = {}, {}
+
+    def visit(control, where):
+        found[where] = {k: control.get(k) or 0 for k in WORKING}
+        for state, parts in (control.get("Status3") or {}).items():
+            states[where, state] = {n: v["Hided"] for n, v in parts.items() if isinstance(v, dict) and "Hided" in v}
+        for key in control.get("ObjList") or []:
+            child = control.get(f"{key}Map")
+            if isinstance(child, dict):
+                visit(child, where + (ux_code.PREFIX.get(child.get("Type"), "?") + str(child.get("Name")),))
+    visit(data["mhxy_data"]["MainMap"], ())
+    return found, states
+
+
+def compare(old, new, codes):
+    """两版界面之间影响功能的差异：(代码用到的, 代码没直接用到的)。"""
+    (a, x), (b, y) = working(old), working(new)
+    problems, notes = [], []
+
+    def tell(name, text):
+        used = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", c) for c in codes)
+        (problems if used else notes).append(text)
+
+    def show(where):
+        return ".".join(where) or "最外层"
+    gone, come = [w for w in a if w not in b], [w for w in b if w not in a]
+    for where in gone:
+        if where[:-1] in a and where[:-1] not in b and any(w[-1] == where[-1] for w in come):
+            continue  # 跟着上层一起挪的，报上层就够
+        moved = next((w for w in come if w[-1] == where[-1]), None)
+        tell(where[-1], f"{show(where)} " + (f"挪到了 {show(moved)}" if moved else "没了（删除或改名）"))
+    for where in b:
+        before = a.get(where) or next((a[w] for w in gone if where and w[-1] == where[-1]), None)
+        for field, word in WORKING.items() if before else ():
+            if before[field] != b[where][field]:
+                tell(where[-1] if where else "", f"{show(where)} 的{word}（{field}）从 {before[field]} 变成 {b[where][field]}")
+    for (where, state), parts in x.items():
+        if where not in b:
+            continue
+        if (where, state) not in y:
+            tell(state, f"{show(where)} 的状态 {state} 没了")
+            continue
+        now = {**y.get((where, "base"), {}), **y[where, state]}
+        was = {**x.get((where, "base"), {}), **parts}
+        for name in {**was, **now}:
+            if bool(was.get(name)) != bool(now.get(name)):
+                tell(state, f"{show(where)} 的状态 {state} 里，{name} 从{'隐藏' if was.get(name) else '显示'}变成{'隐藏' if now.get(name) else '显示'}")
+    return problems, notes
+
+
+def update(folder, root, since=None):
+    prefabs, taken = sorted(folder.glob("*.mhprefab")), []
+    if since:
+        with ThreadPoolExecutor(8) as pool:
+            done = pool.map(lambda p: svn("cat", "-r", since, f"{p.name}@", cwd=folder), prefabs)
+        before = {p.name: d.stdout for p, d in zip(prefabs, done) if not d.returncode}
+        if not before:
+            raise ux.UxError(f"取不到版本 {since} 的界面")
+    else:
+        todo, taken = changes(folder)
+        if both := [n for n in taken if n in todo]:
+            raise ux.UxError(f"这些文件本地也改了，没拉取，先提交或说明以谁为准：{'、'.join(both)}")
+        before = {p.name: p.read_bytes() for p in prefabs}
+        if taken and ux_editor.running():  # 编辑器会弹“文件被外部更改”，不应答就卡住
+            with ux_editor.Session():
+                svn_ok("update", "--accept", "postpone", cwd=folder, timeout=300)
+        elif taken:
+            svn_ok("update", "--accept", "postpone", cwd=folder, timeout=300)
+    codes, problems, notes = ux_prefab.loaders(root), [], []
+    for name, data in before.items():
+        path = folder / name
+        if not path.is_file():
+            problems.append(f"{name}：整个界面没了")
+            continue
+        now = path.read_bytes()
+        if now.replace(b"\r\n", b"\n") == data.replace(b"\r\n", b"\n"):
+            continue
+        used, other = compare(json.loads(data.decode("utf-8-sig")), ux_prefab.load(path)[0], codes.get(re.sub(r"^M(?=\d)", "", name), []))
+        problems += [f"{name}：{t}" for t in used]
+        notes += [f"{name}：{t}" for t in other]
+    return {"ok": not problems, "updated": taken, "problems": problems, "notes": notes}
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="界面工程提交、关联 SVN 前后的检查")
-    parser.add_argument("action", choices=("prepare", "check"))
+    parser.add_argument("action", choices=("prepare", "check", "update"))
+    parser.add_argument("--from", dest="since", type=int, help="update 时不拉取，只和这个版本比")
     parser.add_argument("--root", default=".")
     parser.add_argument("--dir", required=True, help="界面工程目录（*.nxgui）")
     parser.add_argument("--notify", help="同步结果通知谁（公司邮箱）；配置里已有就不改")
@@ -202,9 +295,13 @@ def main(argv=None):
         folder = Path(args.dir).resolve()
         if folder.suffix != ".nxgui" or not folder.is_dir():
             raise ux.UxError(f"{folder} 不是界面工程目录")
-        url = test_url(Path(args.root).resolve())
-        who = f"{os.environ.get('COMPUTERNAME', '')}:{os.environ.get('USERNAME', '')}"
-        result = prepare(folder, url, who, args.notify, args.apply, Path(args.root).resolve()) if args.action == "prepare" else check(folder, url)
+        root = Path(args.root).resolve()
+        if args.action == "update":
+            result = update(folder, root, args.since and str(args.since))
+        else:
+            url = test_url(root)
+            who = f"{os.environ.get('COMPUTERNAME', '')}:{os.environ.get('USERNAME', '')}"
+            result = prepare(folder, url, who, args.notify, args.apply, root) if args.action == "prepare" else check(folder, url)
     except (ux.UxError, OSError, ValueError, ElementTree.ParseError, subprocess.SubprocessError) as error:
         result = {"ok": False, "error": str(error)}
     print(json.dumps(result, ensure_ascii=False, indent=1))

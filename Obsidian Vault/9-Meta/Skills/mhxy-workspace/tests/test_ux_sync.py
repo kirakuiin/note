@@ -89,3 +89,33 @@ def test_network_error_is_not_missing(folder, fake, monkeypatch):
     fake["error"] = b"svn: E170013: Unable to connect"
     with pytest.raises(s.ux.UxError):
         s.check(folder, URL)
+
+
+def ui(*controls, **states):
+    """最外层挂几个控件的界面；控件写成 (类型, 名字, 字段, 子控件...)。"""
+    def one(kind, name, fields, *children):
+        return {"Type": kind, "Name": name, **fields, "ObjList": [c[0] + c[1] for c in children], **{f"{c[0]}{c[1]}Map": one(*c) for c in children}}
+    return {"objects": [], "mhxy_data": {"MainMap": {**one("Dialog", "D", {}, *controls), "Status3": states}}}
+
+
+def test_update_reports_click_moved_to_another_control():
+    old = ui(("Panel", "Art", {}, ("Image", "Title", {"Msg": 1}), ("Image", "Icon", {})))
+    new = ui(("Panel", "Art", {}, ("Image", "Title", {}), ("Image", "Icon", {"Msg": 1, "X": 9})))
+    problems, notes = s.compare(old, new, ["BindTips(self.palArt.imgTitle)"])
+    assert problems == ["palArt.imgTitle 的点击（Msg）从 1 变成 0"] and notes == ["palArt.imgIcon 的点击（Msg）从 0 变成 1"]
+    assert s.compare(old, old, []) == ([], [])
+
+
+def test_update_reports_moved_removed_and_states():
+    old = ui(("Panel", "A", {}, ("Button", "Go", {}), ("Button", "Old", {})), base={"Image|Done": {"Hided": 0}}, Wait={}, Gone={})
+    new = ui(("Panel", "A", {}, ("Button", "New", {})), ("Panel", "B", {}, ("Button", "Go", {"Hided": 1})), base={"Image|Done": {"Hided": 1}}, Wait={})
+    problems, _ = s.compare(old, new, ['self.palA.btnGo; self.palA.btnOld; self.status("Wait"); self.status("Gone")'])
+    assert problems == ["palA.btnGo 挪到了 palB.btnGo", "palA.btnOld 没了（删除或改名）", "palB.btnGo 的隐藏（Hided）从 0 变成 1",
+                        "最外层 的状态 Wait 里，Image|Done 从显示变成隐藏", "最外层 的状态 Gone 没了"]
+
+
+def test_update_stops_when_both_sides_changed(folder, fake, monkeypatch):
+    fake["status"] = entry("M1x_Panel_A_UI.mhprefab", "modified", True)
+    monkeypatch.setattr(s, "svn_ok", lambda *a, **k: pytest.fail("不该拉取"))
+    with pytest.raises(s.ux.UxError, match="本地也改了"):
+        s.update(folder, folder)

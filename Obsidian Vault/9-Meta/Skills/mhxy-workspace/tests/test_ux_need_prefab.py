@@ -323,3 +323,44 @@ def test_check_finds_pictures_that_do_not_follow_the_box(tmp_path, monkeypatch, 
     assert "Glow/Run 只盖住按钮 Wide" in problems(scale=(1.4, 1), at=(80, 148))[0]
     p.main(["check", "--dir", str(folder)])
     assert "没查图片尺寸" in output(capsys)["notes"][0]
+
+
+def drawn(path, width, height, kx=0, ky=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"SP" + struct.pack("<3h4h", 12, 1, 1, width, height, kx, ky))
+
+
+def pictures(*controls):
+    return {"ObjList": [c["Name"] for c in controls], **{c["Name"] + "Map": {"Type": "Image", "X": 0, "Y": 0, "Flag": 0, **c} for c in controls}}
+
+
+def test_misdrawn_reports_seams_and_shifted_icons(tmp_path):
+    folder, root = tmp_path / "M2026a.nxgui", tmp_path / "mhimage"
+    base = folder / "_test_ht/wzife_ht/a"
+    drawn(base / "bar.tcp", 94, 23)
+    drawn(base / "slot.tcp", 56, 56)
+    drawn(base / "icon.tcp", 33, 33, -11, -10)
+    table = {"a/bar": [23, 27, 0, 0]}
+
+    def run(*controls):
+        return p.misdrawn(pictures(*controls), "HT", folder, root, table)
+    bar = {"Name": "Bar", "Filename": "a/bar.tcp", "Width": 140, "Flag": 3}
+    assert "图只有 23" in run({**bar, "Height": 28})[0]
+    assert run({**bar, "Height": 24}) == [] and run({**bar, "Height": 28, "GridInfo": [5, 5, 5, 5, 0]}) == []
+    table.clear()  # 表里没登记的有默认拉伸
+    assert run({**bar, "Height": 28}) == []
+    slot = {"Name": "Slot", "Filename": "a/slot.tcp", "X": 243, "Y": 34, "Width": 56, "Height": 56}
+    icon = {"Name": "Icon", "Filename": "a/icon.tcp", "Width": 33, "Height": 33}
+    assert "位置改成 244, 36" in run(slot, {**icon, "X": 254, "Y": 45})[0]
+    assert run(slot, {**icon, "X": 246, "Y": 36}) == []
+    drawn(base / "small.tcp", 33, 33, -4, -2)
+    assert run(slot, {**icon, "Filename": "a/small.tcp", "X": 252, "Y": 44}) == []  # 框和偏移抵消了，画出来是居中的
+
+
+def test_ready_made_points_at_existing_picture(tmp_path, monkeypatch):
+    drawn(tmp_path / "_test_ht/wzife_ht/new/done.tcp", 81, 36)
+    nodes = [("/A", None, [], {"Filename": "new/done.tcp"}), ("/B", None, [], {"Filename": "old/done.tcp"}), ("/C", None, [], {"Filename": "old/other.tcp"})]
+    monkeypatch.setattr(p, "load", lambda path: ({}, ""))
+    monkeypatch.setattr(p, "tree", lambda data: (nodes, []))
+    note, = p.ready_made(tmp_path, [tmp_path / "x.mhprefab"])
+    assert "/A" in note and "old/done.tcp" in note

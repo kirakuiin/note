@@ -5,7 +5,7 @@
   draft  由稿子的一个窗口生成新界面的初版：文字的内容、位置、颜色、字号直接转；图片先按名字、再按图找资源，
          九宫格查工程的表；找不到的列出名字和位置。按图找的结果拼成一张核对图。第一次查要几分钟，放后台跑。
   pictures  取图：--art 按美术给的 SVN 地址只更新那一个目录；--frame 列出稿子窗口用到的图对应哪个资源，工程里没有的导出稿子原图。
-  check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --root 时再查图片尺寸，给 --pc 时再查互通端缺了哪些控件。
+  check  编辑器数据（objects）和运行时数据（mhxy_data）是否一致、编号重复、引用缺失；给 --root 时再查图片尺寸、拉伸接缝和图标偏位，给 --pc 时再查互通端缺了哪些控件。
   grids  编辑器数据里被清零的九宫按总表补回，运行时数据不动；不加 --apply 只列出要改的。
 
 改已有 prefab 用 ux_editor.save() 写，编辑器里开着的会跟着重新载入。退出码：0 成功；1 失败或检查有问题。
@@ -13,6 +13,7 @@
 import argparse
 from collections import Counter
 import hashlib
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -290,6 +291,7 @@ def lone_grids(nodes, table):
     return wrong, noted
 
 
+@lru_cache(None)
 def picture(name, page, folder, root):
     """资源文件头里的 (宽, 高, 中心点 x, y)；依次找工程本地、项目的 _test、整包资源，找不到返回 None。"""
     pack = "wzife_ht" if page == "HT" else "wzife"
@@ -340,7 +342,10 @@ def misfits(main, page, folder, root, table):
 
 
 def misdrawn(main, page, folder, root, table):
-    """框摆对了、画出来却不对的图片：没有九宫却拉大的会重复画出接缝，资源自带中心点偏移的会偏出底框。"""
+    """框摆对了、画出来却不对的图片：九宫登记为 0 的方向拉大会重复画出接缝，资源自带中心点偏移的会偏出底框。
+
+    表里没登记的图引擎有默认拉伸，不报。
+    """
     wrong = []
 
     def visit(parent, where):
@@ -353,20 +358,34 @@ def misdrawn(main, page, folder, root, table):
             if image:
                 images.append((here, x, y, w, h, image, c.get("Flag") or 0, [abs(s) for s in c.get("LocalScale") or (1, 1)]))
                 low = re.sub(r"^wzife(_ht)?/|\.tcp$", "", name.lower())
-                grid = (c.get("GridInfo") or table.get(low) or table.get(re.sub("^vstyle/", "", low)) or (0, 0, 0, 0))[:4]
+                grid = c.get("GridInfo") or table.get(low) or table.get(re.sub("^vstyle/", "", low)) or (1, 1, 1, 1)
                 for i, (side, size) in enumerate((("宽", w), ("高", h))):
                     if (c.get("Flag") or 0) & (i + 1) and size > image[i] + 1 and not grid[2 * i] + grid[2 * i + 1]:
-                        wrong.append(f"{here} {side} {size}，图只有 {image[i]}，这个方向没有九宫，多出来的会从头再画一遍；{side}改成 {image[i]} 或换能拉伸的图")
+                        wrong.append(f"{here} {side} {size}，图只有 {image[i]}，九宫表里这个方向是 0，多出来的会从头再画一遍；{side}改成 {image[i]} 或换能拉伸的图")
             visit(c, here + "/")
         for here, x, y, w, h, image, flag, scale in images:
             if flag or max(abs(image[2]), abs(image[3])) < 4 or scale != [1, 1]:
                 continue
-            for _, a, b, c, d, *_ in images:  # 按框看在底框正中，说明摆的时候没算偏移
-                if w < c <= 3 * w and h < d <= 3 * h and abs(x + w / 2 - a - c / 2) <= 2 and abs(y + h / 2 - b - d / 2) <= 2:
+            for _, a, b, c, d, under, *_ in images:  # 按框看在底框正中，说明摆的时候没算偏移
+                off = x + w / 2 - a - c / 2, y + h / 2 - b - d / 2
+                real = off[0] - image[2] + under[2], off[1] - image[3] + under[3]
+                if w < c <= 3 * w and h < d <= 3 * h and max(map(abs, off)) <= 3 < max(map(abs, real)):
                     wrong.append(f"{here} 的框在底框正中，但图自带偏移，画出来右 {-image[2]}、下 {-image[3]}；位置改成 {round(a + c / 2 - image[0] / 2 + image[2])}, {round(b + d / 2 - image[1] / 2 + image[3])}")
                     break
     visit(main, "/")
     return wrong
+
+
+def ready_made(folder, files):
+    """工程自己新加的图，和界面里在用的现成图同名：多半是从稿子抠了一张已经有的。"""
+    used = {}
+    for path in files:
+        for where, _, _, control in tree(load(path)[0])[0]:
+            if name := str(control.get("Filename") or "").removeprefix("wzife/"):
+                used.setdefault(name, f"{path.name}：{where}")
+    own = {n for n in used for pack in ("_test_ht/wzife_ht", "_test_pc/wzife") if (Path(folder) / pack / n).is_file()}
+    return [f"{used[n]} 用的 {n} 是工程自己加的，{other} 是现成的同名图；看着一样就换成现成的，不另外出图"
+            for n in sorted(own) for other in sorted(used.keys() - own) if n.rsplit("/", 1)[-1] == other.rsplit("/", 1)[-1]]
 
 
 def crowded(main, filled=lambda name: False):
@@ -465,7 +484,7 @@ def check(folder, only=(), pc=None, root=None):
                 wrong.append(f"PC 没有对应的 {stem}")
         problems += [f"{path.name}：{w}" for w in wrong]
     notes = [f"找不到图，没查尺寸：{n}" for n in dict.fromkeys(lost)] if root else ["没查图片尺寸：要加 --root <项目>"]
-    notes += linshi_left(files, root) + extra
+    notes += linshi_left(files, root) + extra + ready_made(folder, sorted(folder.glob("*.mhprefab")))
     return {"ok": not problems, "files": len(files), "problems": problems, "notes": notes}
 
 
