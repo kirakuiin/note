@@ -89,3 +89,27 @@ def test_snapshot_survives_json():
     data = ui(("Panel", "A", {}, ("Button", "Go", {"Hided": 1})), base={"Image|X": {"Hided": 1}})
     kept = json.loads(json.dumps(r.snapshot(data)))
     assert r.restore(kept) == r.ux_sync.working(data)
+
+
+def test_ui_registered_after_passing_is_tracked(work, tmp_path):
+    write, _, _, check = work
+    check()
+    write("Panel_Tip", ("Image", "Icon", {"Msg": 1}))
+    (tmp_path / "code/gameplay/tips").mkdir(parents=True)  # 不在 ui_msg 里的代码也要认
+    (tmp_path / "code/gameplay/tips/tip.py").write_text('F = "1x_Panel_Tip_UI.mhprefab"\nself.imgIcon\n', encoding="utf-8")
+    style = tmp_path / "figma/样式-HT.json"
+    config = json.loads(style.read_text(encoding="utf-8"))
+    config["pairs"].append({"board": "1:1", "ui": "Panel_Tip"})
+    style.write_text(json.dumps(config), encoding="utf-8")
+    assert any("以后才登记" in n for n in check()["notes"]) and not any("以后才登记" in n for n in check()["notes"])
+    write("Panel_Tip", ("Image", "Icon", {}))
+    assert check()["retest"] == {"A1": "点标题"}
+
+
+def test_child_panel_uses_code_of_its_parent():
+    parent, child = ui(("Panel", "Slot", {"UIName": "ui_ht/M1x_Panel_Child_UI.mhprefab"})), ui(("Image", "A", {}))
+    names = ("M1x_Dialog_Shop_UI.mhprefab", "M1x_Panel_Child_UI.mhprefab", "M1x_Panel_Hung_UI.mhprefab")
+    datas = dict(zip(names, (parent, child, child)))
+    codes = r.ux_prefab.users(datas, {"1x_Dialog_Shop_UI.mhprefab": ["code"]})
+    assert codes == {names[0]: ["code"], names[1]: ["code"], names[2]: []}
+    assert r.ux_prefab.users(datas, {names[0]: ["code"]}, [(names[0], names[2])])[names[2]] == ["code"]

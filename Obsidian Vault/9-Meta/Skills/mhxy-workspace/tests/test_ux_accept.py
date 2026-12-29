@@ -155,7 +155,35 @@ def test_finished_document_is_short(draft, capsys):
     first.update(result="服务端负责", note="都由服务端决定")
     second.update(result="服务端负责", note="都由服务端决定")
     assert run("build") == 0
+    text_ = (folder / "验收-PC.md").read_text(encoding="utf-8")
+    assert "没验到 2" in text_ and "没写协议或代码位置：都由服务端决定" in text_ and "### A01" in text_  # 没依据的不算有结论
+    for item in (first, second):
+        item["note"] = "都由服务端决定，见 shop_pto.buy"
+    assert run("build") == 0
     assert "- **A01 第1条、A02 第2条**：都由服务端决定" in (folder / "验收-PC.md").read_text(encoding="utf-8")
+
+
+def test_lock_covers_new_items_and_how(draft, capsys):
+    doc, run, cache, folder, board = draft
+    a.picture_path(cache, board["id"]).write_bytes(png())
+    lock = folder / "验收-PC.lock.json"
+    assert run("build", "--lock") == 0
+    first = doc["items"][0]
+    first["how"] = "截图"
+    capsys.readouterr()
+    assert run("build") == 1 and "A01" in output(capsys)["error"]
+    first["how"] = "程序"
+    doc["items"].append({**first, "id": "A09"})
+    assert run("build") == 1 and "A09" in output(capsys)["error"]
+    first.update(expect=["改了"], result="通过")
+    doc["items"].pop()
+    assert run("build", "--lock") == 1 and "未验" in output(capsys)["error"]  # 预期改了，旧结论不能留
+    first["result"] = "未验"
+    assert run("build", "--lock") == 0
+    first["result"] = "通过"
+    assert run("build") == 0 and run("build", "--lock") == 0
+    lock.write_text(json.dumps(a.fingerprints(doc["items"], a.BEFORE)), encoding="utf-8")  # 早先的锁照样认，并补全
+    assert run("build") == 0 and "fields" in json.loads(lock.read_text(encoding="utf-8"))
 
 
 def test_server_boards_need_phases(draft, capsys):

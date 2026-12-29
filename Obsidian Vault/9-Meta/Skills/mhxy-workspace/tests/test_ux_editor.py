@@ -150,3 +150,26 @@ def test_bare_image_names_get_full_path(tmp_path):
     main = e.nest(source, "HT", missing)["MainMap"]
     assert [main[f"{k}Map"]["Filename"] for k in "ABCD"] == ["vstyle/image3/底.tcp", "vstyle/button/钮.tcp", "重", "x/y.tcp"]
     assert main["Filename"] == "normal_m2" and missing == ["Shop/C：重"]
+
+
+def test_save_stops_when_file_changed_since_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(e, "documents", lambda: None)
+    path = tmp_path / "A.mhprefab"
+    path.write_bytes(json.dumps({"objects": [], "mhxy_data": {"MainMap": {}}}).encode())
+    data, text = e.prefab.load(path)
+    path.write_bytes(text.encode() + b" ")  # 读完以后别人改了
+    with pytest.raises(ux.UxError, match="别人改过"):
+        e.save({path: b"mine"})
+    assert path.read_bytes().endswith(b" ")
+    e.prefab.load(path)
+    e.save({path: b"one"})
+    e.save({path: b"two"})  # 自己连着写不算
+    assert path.read_bytes() == b"two"
+
+
+def test_unknown_editor_state_reopens_only_when_checked_before():
+    def answer_with(**more):
+        space = {}
+        exec(e.INSIDE % json.dumps({"state": "", "jobs": [], "seconds": 1, **more}), space)
+        return space["unsaved"]()  # 测试环境里没有编辑器模块，等于查不到
+    assert answer_with() == [""] and answer_with(clean=True) == []

@@ -158,6 +158,9 @@ class TestReportTests(unittest.TestCase):
             with patch.object(t, "linshi_gate", return_value=(["界面 A 还有临时图"], [])):
                 self.assertIn("界面 A", self.run_main(argv, client)[2]["error"])  # 有临时图不保存
                 self.assertEqual(self.run_main(argv[:-1], client)[1]["linshi"], ["界面 A 还有临时图"])  # 预览照常，列出来
+            with patch.object(t, "ui_gate", return_value=(["HT 验收未验：A01"], [])):
+                self.assertIn("A01", self.run_main(argv, client)[2]["error"])
+                self.assertEqual(self.run_main(argv[:-1], client)[1]["ui"], ["HT 验收未验：A01"])
             client.save.assert_not_called()
             path.write_text("<div>新</div>", encoding="utf-8")
             self.assertEqual(self.run_main(argv, client)[0], 1)

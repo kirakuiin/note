@@ -157,8 +157,7 @@ def prepare(folder, url, who, notify, apply, root=None):
     if not new["notify_popos"]:
         notes.append("没写同步结果通知谁，用 --notify <邮箱> 补上")
     try:
-        unsaved = [d["path"] for d in json.loads(ux_editor.call("document.list", 15)) if d.get("is_modified") and folder.name in str(d.get("path"))]
-        problems += [f"编辑器里有没保存的改动：{p}" for p in unsaved]
+        problems += [f"编辑器里有没保存的改动：{d['path']}" for d in ux_editor.in_folder(ux_editor.documents(), folder) if d.get("is_modified")]
     except (ux.UxError, ValueError) as error:
         notes.append(f"没查编辑器里有没有没保存的改动：{error}")
     if changed and apply and not problems:
@@ -230,6 +229,9 @@ def differ(old, new, codes):
     def by_state(where):  # 显隐由外层的状态决定的，按各状态的结果比，不看默认值
         return any(where[:len(w)] == w and any(coded(n) == where[len(w):] for n in parts) for (w, s), parts in x.items() if s == "base" and (w, s) in y)
 
+    def hidden(parts, controls, where, name):  # 状态里没写显隐的，看控件自己的
+        return bool(parts.get(name, controls.get(where + coded(name), {}).get("Hided")))
+
     def coded(name):  # 状态里的写法 "Panel|A->Image|B" 换成代码里的名字
         return tuple(ux_code.PREFIX.get(p.partition("|")[0], "?") + p.partition("|")[2] for p in name.split("->"))
 
@@ -245,7 +247,7 @@ def differ(old, new, codes):
         before = a.get(where) or next((a[w] for w in gone if where and w[-1] == where[-1]), None)
         for field, word in WORKING.items() if before else ():
             if before[field] != b[where][field] and not (field == "Hided" and by_state(where)):
-                tell(where[-1] if where else "", f"{show(where)} 的{word}（{field}）从 {before[field]} 变成 {b[where][field]}")
+                tell(where[-1] if where else "", f"{show(where)} 的{word}（{field}）从 {before[field]} 变成 {b[where][field]}", sure=not where)  # 最外层没有名字，改了都算
     for (where, state), parts in x.items():
         if where not in b:
             continue
@@ -255,11 +257,29 @@ def differ(old, new, codes):
         now = {**y.get((where, "base"), {}), **y[where, state]}
         was = {**x.get((where, "base"), {}), **parts}
         for name in {**was, **now}:
-            if bool(was.get(name)) != bool(now.get(name)):
+            before, after = hidden(was, a, where, name), hidden(now, b, where, name)
+            if before != after:
                 # 默认状态只在代码不切这组状态时才看得到
                 still = state == "base" and used(coded(name)[-1]) and not any(used(s) for w, s in y if w == where and s != "base")
-                tell("" if state == "base" else state, f"{show(where)} 的状态 {state} 里，{name} 从{'隐藏' if was.get(name) else '显示'}变成{'隐藏' if now.get(name) else '显示'}", still)
+                tell("" if state == "base" else state, f"{show(where)} 的状态 {state} 里，{name} 从{'隐藏' if before else '显示'}变成{'隐藏' if after else '显示'}", still)
     return problems, notes
+
+
+def pull(folder):
+    """拉取工程。编辑器里有没保存的改动时不拉：之后一保存就把别人的改动盖掉。"""
+    def take():
+        done = svn_ok("update", "--accept", "postpone", cwd=folder, timeout=300).decode("gbk", "replace")
+        if bad := re.findall(r"(?m)^(?=.{0,3}C)[ A-Z]{4} (.+?)\r?$", done):
+            raise ux.UxError(f"拉取后有冲突，先处理再继续：{'、'.join(bad)}")
+    opened = ux_editor.in_folder(ux_editor.documents(), folder)
+    if unsaved := [Path(d["path"]).name for d in opened if d.get("is_modified")]:
+        raise ux.UxError(f"编辑器里有没保存的改动，没拉取，先保存或放弃：{'、'.join(unsaved)}")
+    if not opened:
+        return take()
+    with ux_editor.Session(clean=True) as session:  # 编辑器会弹“文件被外部更改”，不应答就卡住
+        take()
+        if stuck := ux_editor.reloaded(session, 15)["blocked"]:
+            raise ux.UxError(f"已经拉取，但编辑器的弹窗关不掉：{stuck}")
 
 
 def update(folder, root, since=None):
@@ -275,12 +295,14 @@ def update(folder, root, since=None):
         if both := [n for n in taken if n in todo]:
             raise ux.UxError(f"这些文件本地也改了，没拉取，先提交或说明以谁为准：{'、'.join(both)}")
         before = {p.name: p.read_bytes() for p in prefabs}
-        if taken and ux_editor.running():  # 编辑器会弹“文件被外部更改”，不应答就卡住
-            with ux_editor.Session():
-                svn_ok("update", "--accept", "postpone", cwd=folder, timeout=300)
-        elif taken:
-            svn_ok("update", "--accept", "postpone", cwd=folder, timeout=300)
-    codes, problems, notes = ux_prefab.loaders(root), [], []
+        if taken:
+            pull(folder)
+    problems, notes = [], []
+    datas = {p.name: ux_prefab.load(p)[0] for p in sorted(folder.glob("*.mhprefab"))}
+    for name, data in before.items():  # 引用关系按拉取前后的都算
+        if name not in datas:
+            datas[name] = json.loads(data.decode("utf-8-sig"))
+    codes = ux_prefab.users(datas, ux_prefab.loaders(root))
     for name, data in before.items():
         path = folder / name
         if not path.is_file():
@@ -289,7 +311,7 @@ def update(folder, root, since=None):
         now = path.read_bytes()
         if now.replace(b"\r\n", b"\n") == data.replace(b"\r\n", b"\n"):
             continue
-        used, other = compare(json.loads(data.decode("utf-8-sig")), ux_prefab.load(path)[0], codes.get(re.sub(r"^M(?=\d)", "", name), []))
+        used, other = compare(json.loads(data.decode("utf-8-sig")), datas[name], codes.get(name, []))
         problems += [f"{name}：{t}" for t in used]
         notes += [f"{name}：{t}" for t in other]
     return {"ok": not problems, "updated": taken, "problems": problems, "notes": notes}

@@ -13,6 +13,7 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 from urllib.error import HTTPError, URLError
@@ -28,7 +29,9 @@ import workspace  # noqa: E402
 MAIN = "主图"  # 画板左栏的界面图；其他小节名取稿子右栏的标题
 SCALE = 2
 MIN_UI_TEXT = 6  # 界面示意里短于这个字数的多是按钮和占位，不强制逐个验收
-LOCKED = ("board", "title", "pre", "steps", "expect", "quote", "from_image")
+BEFORE = ("board", "title", "pre", "steps", "expect", "quote", "from_image")  # 早先的锁只锁这些
+LOCKED = BEFORE + ("how", "server", "phases", "sections", "inferred")
+BASIS = re.compile(r"[A-Za-z]\w*_\w+|\w+\.(?:py|c|h|pto)\b")  # “服务端负责”的依据：协议名或代码位置
 PASSED = ("通过", "通过（模拟数据）", "已修复")
 PHASES = ("数据未到", "重复刷新", "切走再切回")  # 用到服务端数据的画板都要验的过程状态
 RESULTS = PASSED + ("不通过", "服务端负责", "没验到", "待确认", "未验")
@@ -153,24 +156,38 @@ def check(doc, boards):
     return errors
 
 
-def fingerprints(items):
-    return {i["id"]: hashlib.sha256(json.dumps([i.get(f) for f in LOCKED], ensure_ascii=False).encode()).hexdigest()
+def fingerprints(items, fields=LOCKED):
+    return {i["id"]: hashlib.sha256(json.dumps([i.get(f) for f in fields], ensure_ascii=False).encode()).hexdigest()
             for i in items}
 
 
+def standing(item):
+    """条目实际算什么结论：“服务端负责”没写协议或代码位置的，算没验到。"""
+    result = item.get("result", "未验")
+    return "没验到" if result == "服务端负责" and not BASIS.search(ux.flat(item.get("note") or "")) else result
+
+
 def check_lock(items, path, lock):
-    current = fingerprints(items)
+    old = json.loads(path.read_bytes()) if path.is_file() else {}
+    wide = "fields" in old  # 早先的锁没有记锁了哪些字段
+    old, current = old["items"] if wide else old, fingerprints(items, tuple(old["fields"]) if wide else BEFORE)
+
+    def write():
+        workspace.atomic_write(path, json.dumps({"fields": LOCKED, "items": fingerprints(items)}, indent=1).encode())
     if lock:
-        workspace.atomic_write(path, json.dumps(current, indent=1).encode())
+        if stale := sorted(i["id"] for i in items if old and i.get("result") in PASSED and old.get(i["id"]) != current[i["id"]]):
+            raise ux.UxError(f"这些条目的预期改了或是新加的，结论却还是通过；先把 result 改成“未验”再 --lock，重验后再写：{'、'.join(stale)}")
+        write()
         return
     if not path.is_file():
         if any(i.get("result", "未验") != "未验" for i in items):
             raise ux.UxError("预期还没锁定就有结论了；先用 --lock 锁定再验收")
         return
-    old = json.loads(path.read_bytes())
-    changed = sorted(i for i in old if current.get(i) != old[i])
+    changed = sorted(i for i in {**old, **current} if current.get(i) != old.get(i))
     if changed:
-        raise ux.UxError(f"锁定后预期被改或被删：{'、'.join(changed)}。改回去；确实要改的先征得用户同意，再加 --lock")
+        raise ux.UxError(f"锁定后预期被改、被删或新加：{'、'.join(changed)}。改回去；确实要改的先征得用户同意，再加 --lock")
+    if not wide:
+        write()
 
 
 # ---------- 生成 ----------
@@ -326,13 +343,18 @@ def run(args):
         if item["id"] in retest["retest"]:
             why = "；".join(w for w, numbers in retest["why"].items() if item["id"] in numbers)
             item.update(result="未验", note=f"原来是“{item['result']}”，之后界面改了，要重验：{why}")
+    baseless = [i["id"] for i in doc["items"] if standing(i) != i.get("result", "未验")]
+    for item in doc["items"]:
+        if item["id"] in baseless:
+            item.update(result="没验到", note=f"写的是“服务端负责”，没写协议或代码位置：{ux.flat(item['note'])}")
     scope = doc.get("scope") or list(boards)
     shown = {i["board"] for i in doc["items"] if expanded(i)}  # 没有展开条目的画板不用裁图
     pictures = crop({b: boards[b] for b in boards if b in shown}, nodes, cache, folder / f"图-{page}", f"图-{page}", data)
     report = folder / f"验收-{page}.md"
     workspace.atomic_write(report, render(doc, data, key, page, boards, pictures,
                                              ux_effect.references(folder, page), ux_effect.state(folder, page)).encode("utf-8"))
-    return {"report": str(report), "retest": retest["retest"], "notes": retest["notes"], "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
+    notes = retest["notes"] + ([f"这些“服务端负责”没写协议或代码位置，算没验到：{'、'.join(baseless)}"] if baseless else [])
+    return {"report": str(report), "retest": retest["retest"], "notes": notes, "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
             "results": dict(Counter(i.get("result", "未验") for i in doc["items"])),
             "effect": ux_effect.state(folder, page) or "已用 GUI 效果图", "not_in_scope": [ux.names(boards[b]) for b in boards if b not in scope]}
 

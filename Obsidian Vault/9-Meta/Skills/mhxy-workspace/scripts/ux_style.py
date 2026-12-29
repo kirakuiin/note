@@ -41,6 +41,7 @@ SAME_PIXELS = 8  # 同一张图的平均色差在 3 以内，不同的图在 25 
 RESOURCE_ROOT = os.environ.get("MHXY_RES_ROOT", r"O:\pc_all\xyq_all_res")  # _test 里没有的资源从这里找
 COMMON = ("newuniversal2020", "newuniversal2021_yellow")  # 通用控件目录，用来提示稿子要的是哪个资源
 DECISIONS = ("不是问题", "待确认")
+MANY = 5  # 一条规则放过这么多处以上就列出来
 PROGRAM = "程序内容"  # 脚本自己下的结论：代码会填、会改，静态的值不用和稿子一样
 FINE = ("不是问题", PROGRAM)
 FEW = 3  # 稿子窗口里取到的内容少于它，说明那里贴的是图，没数据可比
@@ -278,16 +279,18 @@ class Pictures:
         container = "wzife_ht" if page == "HT" else "wzife"
         bases = [root.parent / "_test", Path(RESOURCE_ROOT)]
         self.folders = [b / c for b in bases for c in dict.fromkeys((container, "wzife"))]
-        self.frames, self.boards, self.core, self.image, self.failed = {}, {}, None, None, False
+        self.frames, self.boards, self.core, self.image, self.failed, self.unsure = {}, {}, None, None, False, ""
         try:
             from PIL import Image
             self.image = Image
             Image.MAX_IMAGE_PIXELS = None
             self.core = tcp_view.TcpCore(tcp_view.find_dll())
         except ImportError:
-            warnings.append("没装 Pillow，图片只比名字")
+            self.unsure = "没装 Pillow"
         except (tcp_view.TcpViewError, OSError) as error:
-            warnings.append(f"不能解码 TCP，图片只比名字：{error}")
+            self.unsure = f"不能解码 TCP：{error}"
+        if self.unsure:
+            warnings.append(f"{self.unsure}，图片只比名字")
 
     def close(self):
         if self.core:
@@ -318,12 +321,19 @@ class Pictures:
                     workspace.atomic_write(folder / f"{ref}.png", response.read())
             with ThreadPoolExecutor(8) as pool:
                 list(pool.map(fetch, [ref for ref in missing if urls.get(ref)]))
+            if left := sum(not urls.get(ref) for ref in missing):
+                self.lack(f"Figma 没给 {left} 张图的地址")
         except (HTTPError, URLError, OSError, ValueError, KeyError, ux.UxError) as error:
             reason = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
             if isinstance(error, HTTPError) and error.code == 403 and listing.is_file():
                 listing.unlink()  # 图片地址会过期，下次重新取清单
             self.failed = True  # 令牌或地址有问题时再请求也一样，这次不再试
-            self.warnings.append(f"稿子原图没取全（{reason}），缺的只比名字")
+            self.lack(reason + ("，Figma 令牌失效" if reason in ("HTTP 401", "HTTP 403") else ""))
+
+    def lack(self, reason):
+        self.unsure = f"稿子原图没取全（{reason}）"
+        if (text := f"{self.unsure}，缺的只比名字") not in self.warnings:
+            self.warnings.append(text)
 
     @staticmethod
     def refs(node):
@@ -861,17 +871,28 @@ def render(name, page, reports, decisions, warnings, beside=()):
 
 
 def settled_by_rules(config, reports):
-    """rules 里写的条件都符合就套用同一个结论：同一种原因的差异只写一次。单条写的 decisions 优先。"""
-    decisions, unused = dict(config.get("decisions") or {}), []
+    """rules 里写的条件都符合就套用同一个结论：同一种原因的差异只写一次。单条写的 decisions 优先。
+
+    只写了界面、种类的规则不生效：整个界面这一类差异以后都不会再报。返回 (结论, 提醒)。
+    """
+    decisions, unused, used = dict(config.get("decisions") or {}), [], []
     for rule in config.get("rules") or []:
         wanted = {k: v for k, v in rule.items() if k in ("prefab", "kind", "name", "draft", "actual", "where")}
         if not wanted or not all(wanted.values()) or rule.get("result") not in DECISIONS or not rule.get("note"):
             raise ux.UxError(f"rules 每条要写条件（不能留空，空的会盖住所有差异）、result（{'、'.join(DECISIONS)}）和 note：{rule}")
-        hits = [f["id"] for r in reports for f in r["found"] if all(v in {**f, "prefab": r["prefab"]}[k] for k, v in wanted.items())]
-        for ident in hits:
-            decisions.setdefault(ident, {"result": rule["result"], "note": rule["note"]})
+        hits = [(f["id"], r["prefab"]) for r in reports for f in r["found"] if all(v in {**f, "prefab": r["prefab"]}[k] for k, v in wanted.items())]
+        shown, places = json.dumps(wanted, ensure_ascii=False), len({p for _, p in hits})
         if not hits:
-            unused.append(f"没用到的规则，可以删：{json.dumps(wanted, ensure_ascii=False)}")
+            unused.append(f"没用到的规则，可以删：{shown}")
+        elif not wanted.keys() & {"name", "draft", "actual", "where"}:
+            unused.append(f"规则太宽，没有生效，要写明是哪个控件或内容（name、where、draft、actual）：{shown}，会放过 {len(hits)} 处")
+            continue
+        else:
+            used.append((len(hits), places, shown))
+        for ident, _ in hits:
+            decisions.setdefault(ident, {"result": rule["result"], "note": rule["note"]})
+    if many := sorted((u for u in used if u[0] > MANY), reverse=True):
+        unused.append(f"{len(used)} 条规则在用，这些放过得多，确认每条都是同一个原因：{'；'.join(f'{shown} {n} 处、{places} 个界面' for n, places, shown in many)}")
     return decisions, unused
 
 
@@ -1047,7 +1068,8 @@ def run(args):
     if not reports and not warnings:
         raise ux.UxError("pairs 是空的")
     used = {pair["board"] for pair in config["pairs"]}
-    warnings += [f"画板“{ux.names(b)}”没有对应的 prefab" for i, b in boards.items() if i not in used]
+    unpaired = [ux.names(b) for i, b in boards.items() if i not in used]
+    warnings += [f"画板“{name}”没有对应的 prefab" for name in unpaired]
     warnings += [note] if (note := ux_effect.state(folder, page)) else []
     ids = {f["id"] for r in reports for f in r["found"]}
     pictured = folder / f"图-{page}"
@@ -1062,7 +1084,7 @@ def run(args):
                                              beside_effect(reports, ux_effect.references(folder, page), folder)).encode("utf-8"))
     return {"report": str(report), "prefabs": {r["prefab"]: {"frame": r["frame"], "items": r["items"], "matched": r["matched"],
             "differences": dict(Counter(f["kind"] for f in r["found"]))} for r in reports},
-            "open": len(ids - set(decisions)),
+            "open": len(ids - set(decisions)), "unpaired": unpaired, "unsure": pictures.unsure,
             "pairs": [{"pair": p, "board": ux.names(boards[p["board"]]), **next(({"data": r["data"], "shown": r["shown"]} for r in reports if r["pair"] is p), {"data": False, "shown": ""})}
                       for p in config["pairs"]],
             "waiting": [f"{r['prefab']} {f['name'] or f['where']}：{decisions[f['id']]['note']}" for r in reports for f in r["found"]

@@ -77,6 +77,9 @@ def load_token(config):
     raise UxError("没有 Figma token：设置环境变量 FIGMA_TOKEN，或在 skill_libraries 里配置含 figma-link-reader 的技能库")
 
 
+READ = {}  # {界面文件: 读进来时的内容}；写回之前比对，中间被别人改过就不写
+
+
 def fetch(key, token):
     """请求一次整份文件，失败即停：Figma 对请求次数有限额，不自动重试。"""
     request = Request(f"https://api.figma.com/v1/files/{key}")

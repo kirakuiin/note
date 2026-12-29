@@ -43,6 +43,7 @@ def load(path):
         data["objects"], data["mhxy_data"]["MainMap"]
     except (OSError, ValueError, KeyError, TypeError):
         raise ux.UxError(f"{path} 不是能识别的 mhprefab") from None
+    ux.READ[Path(path).resolve()] = text
     return data, text
 
 
@@ -218,14 +219,34 @@ def linshi_left(files, root):
 # ---------- check ----------
 
 def loaders(root):
-    """{界面文件名: 加载它的界面代码}。互通端和 PC 共用代码，代码里写的是 PC 的名字。"""
+    """{界面文件名: 加载它的界面代码}。互通端和 PC 共用代码，代码里写的多是 PC 的名字。"""
     found = {}
-    for path in sorted(p for d in ("westworld/ui_msg", "gameplay/ui_msg") for p in (Path(root) / d).rglob("*.py")):
+    for path in sorted(p for d in ("westworld", "gameplay") for p in (Path(root) / d).rglob("*.py")):
         text = path.read_bytes()
         if b".mhprefab" in text:
             text = text.decode("utf-8", "replace")
             for name in set(re.findall(r"[\w.-]+\.mhprefab", text)):
                 found.setdefault(name, []).append(text)
+    return found
+
+
+def users(datas, texts, mounts=()):
+    """{界面文件名: 用到它的代码}。被引用的、代码挂上去的子面板，父窗口的代码也算它的。mounts 是 [(父窗口, 子面板)]。"""
+    inside = {}
+    for name, data in datas.items():
+        inside.setdefault(name, set()).update(Path(str(used).replace("\\", "/")).name for _, used in references(data))
+    for parent, child in mounts:
+        inside.setdefault(parent, set()).add(child)
+    found = {name: [] for name in datas}
+    for name in datas:
+        own = [t for n in dict.fromkeys((name, re.sub(r"^M(?=\d)", "", name))) for t in texts.get(n, [])]
+        todo, seen = [name], set()
+        while todo and own:
+            one = todo.pop()
+            if one not in seen:
+                seen.add(one)
+                found.setdefault(one, []).extend(t for t in own if t not in found.get(one, ()))
+                todo += inside.get(one, ())
     return found
 
 

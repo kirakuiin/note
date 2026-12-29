@@ -262,6 +262,12 @@ def linshi_gate(root, folders):
         raise TestReportError(str(error)) from None
 
 
+def ui_gate(root, folders):
+    """界面的提测前检查：(问题, 说明)。"""
+    import ux_ready
+    return ux_ready.gate(root, folders)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -276,7 +282,7 @@ def main(argv=None):
     parser.add_argument("--attention-file", type=Path, help="save：“测试需特别注意”中客户端部分的 HTML 文件（UTF-8），追加在服务端内容之后")
     parser.add_argument("--replace-attention", action="store_true", help="save：不保留“测试需特别注意”的现有内容，整段替换")
     parser.add_argument("--apply", action="store_true", help="save：确认后实际保存")
-    parser.add_argument("--root", type=Path, help="save：项目目录，用来查界面里还有没有 linshi 临时图；有就不能保存")
+    parser.add_argument("--root", type=Path, help="save：项目目录，用来查界面的临时图、同步、重验和验收结论；有问题就不能保存")
     parser.add_argument("--ui", nargs="*", default=[], help="save：没在 样式-<页>.json 登记过的界面工程目录")
     parser.add_argument("--global-config", "--config", dest="config", type=Path, default=Path.home() / ".mhxy-workspace/config.json")
     args = parser.parse_args(argv)
@@ -292,8 +298,9 @@ def main(argv=None):
                 raise TestReportError("--test-request-id 必须是纯数字")
             attention = read_text(args.attention_file).strip() if args.attention_file else ""
             if not args.root or not args.root.is_dir():
-                raise TestReportError("save 需要 --root（项目目录），用来检查临时图")
+                raise TestReportError("save 需要 --root（项目目录），用来检查界面")
             pending, linshi_notes = linshi_gate(args.root, args.ui)
+            unready, ui_notes = ui_gate(args.root, args.ui)
         client = connect(args.config)
         if args.action == "prepare":
             result = prepare(client, args.issue_id)
@@ -307,9 +314,11 @@ def main(argv=None):
             replaced = merge_attention((existing or {}).get("attition"), attention, args.replace_attention)[1]
             result = {"applied": args.apply, "mode": "更新" if args.test_request_id else "新建", "fields": fields,
                       "attention_issues": issues, "attention_replaced": replaced,
-                      "linshi": pending, "notes": linshi_notes}
+                      "linshi": pending, "ui": unready, "notes": linshi_notes + ui_notes}
             if args.apply and pending:
                 raise TestReportError("界面还有 linshi 临时图，未保存：" + "；".join(pending))
+            if args.apply and unready:
+                raise TestReportError("界面还没到能提测的状态，未保存：" + "；".join(unready))
             if args.apply and issues:
                 raise TestReportError("“测试需特别注意”内容有问题，未保存：" + "；".join(issues))
             if args.apply:

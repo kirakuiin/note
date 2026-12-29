@@ -75,8 +75,8 @@ def unsaved():
     try:
         documents = sys.modules["nxconverter.pencil2nxgui.processor"].EditContext.instance().documents
         return [os.path.basename(str(d.document_physical_path)) for d in documents.document_list if d.is_modified()]
-    except Exception:  # 查不到就当都没保存，宁可忽略
-        return [""]
+    except Exception:  # 查不到就当都没保存，宁可忽略；操作前已经查过没有的才重新打开
+        return [] if TASK.get("clean") else [""]
 
 def native():
     """编辑器弹出的系统窗口（选文件之类），Qt 看不到。"""
@@ -252,14 +252,15 @@ def call(tool, timeout=60, **arguments):
 class Session:
     """一次操作：在编辑器里装上弹窗应答，结束时撤掉并删掉留下的脚本。"""
 
-    def __init__(self, jobs=(), seconds=120, discard=()):
-        self.discard = list(discard)
+    def __init__(self, jobs=(), seconds=120, discard=(), clean=False):
+        """clean：已经查过，要动的文件在编辑器里都没有没保存的改动。"""
+        self.discard, self.clean = list(discard), clean
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.state, self.jobs, self.seconds, self.copied = Path(self.folder.name) / "state.json", list(jobs), seconds, None
 
     def __enter__(self):
         script = Path(self.folder.name) / "ux_editor_task.py"
-        task = {"state": self.state.as_posix(), "jobs": self.jobs, "seconds": self.seconds + 30, "discard": self.discard}
+        task = {"state": self.state.as_posix(), "jobs": self.jobs, "seconds": self.seconds + 30, "discard": self.discard, "clean": self.clean}
         script.write_text(INSIDE % json.dumps(task), encoding="utf-8")
         try:
             result = json.loads(call("test.run_py", path=script.as_posix()))
@@ -304,23 +305,62 @@ class Session:
         self.folder.cleanup()
 
 
+def documents():
+    """编辑器里开着的文件；编辑器没开返回 None，开着却连不上时抛出。"""
+    try:
+        return json.loads(call("document.list"))
+    except ux.UxError as error:
+        if "连不上" not in str(error):
+            raise
+        return None
+
+
+def in_folder(listed, folder):
+    """开着的文件里属于这个工程目录的。"""
+    return [d for d in listed or () if Path(str(d.get("path")).replace("\\", "/")).parent.name.lower() == Path(folder).name.lower()]
+
+
+def reloaded(session, seconds):
+    """文件在外面改过之后，等编辑器的弹窗都应答完，返回处理掉的弹窗。"""
+    end, state = time.time() + 5, {}
+    while time.time() < end:  # 设成自动载入的文件不弹窗
+        state = session.read()
+        if state["popups"] and not state["blocked"]:
+            break
+        time.sleep(0.2)
+    call("document.list", timeout=seconds)  # 能返回说明弹窗都关了
+    return session.read()
+
+
+def untouched(files):
+    """写之前确认磁盘上还是读进来时的样子，中间被别人改过（拉取、另一个会话）就不写。"""
+    def text(path):
+        try:
+            return path.read_bytes().decode("utf-8-sig")
+        except (OSError, ValueError):
+            return None
+    if wrong := [p.name for p in files if p.resolve() in ux.READ and text(p) != ux.READ[p.resolve()]]:
+        raise ux.UxError(f"读进来以后被别人改过，没有写，重新读取再改：{'、'.join(wrong)}")
+
+
 def save(files, seconds=15, discard=()):
     """把 {路径: 字节} 写进工程，编辑器里开着的跟着重新载入，返回处理掉的弹窗。
 
     弹窗出来后编辑器就不响应调用了，所以应答要在写之前装好。编辑器里有没保存改动的文件不写；
     用户同意放弃的，把文件名写进 discard，只对这几个生效。编辑器开着却连不上时也不写：查不到它开着哪些文件。
+    用 ux_prefab.load 读过的，磁盘上的内容和读的时候不同也不写。
     """
     files = {Path(p): data for p, data in files.items()}
 
     def write():
+        untouched(files)
         for path, data in files.items():
             path.write_bytes(data)
-    try:
-        listed = json.loads(call("document.list"))
-    except ux.UxError as error:
-        if "连不上" not in str(error):
-            raise
-        write()  # 编辑器没开
+            if path.resolve() in ux.READ:
+                ux.READ[path.resolve()] = data.decode("utf-8-sig")
+    listed = documents()
+    if listed is None:  # 编辑器没开
+        write()
         return []
     opened = [d for d in listed if any(str(d.get("path")).replace("\\", "/").lower().endswith(f"{p.parent.name}/{p.name}".lower()) for p in files)]
     if busy := [Path(d["path"]).name for d in opened if d.get("is_modified") and Path(d["path"]).name not in discard]:
@@ -329,15 +369,9 @@ def save(files, seconds=15, discard=()):
         write()
         return []
     before = current()
-    with Session(seconds=seconds, discard=discard) as session:
+    with Session(seconds=seconds, discard=discard, clean=True) as session:
         write()
-        end, state = time.time() + 5, {}
-        while time.time() < end:  # 设成自动载入的文件不弹窗
-            state = session.read()
-            if state["popups"] and not state["blocked"]:
-                break
-            time.sleep(0.2)
-        call("document.list", timeout=seconds)  # 能返回说明弹窗都关了
+        reloaded(session, seconds)
         if before and current() != before:  # 重新打开会切走用户正在看的文件
             call("document.open_mhprefab", file_path=before)
         state = session.read()

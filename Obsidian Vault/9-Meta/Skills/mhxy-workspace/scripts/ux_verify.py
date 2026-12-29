@@ -3,10 +3,11 @@
 
 读工作区 figma/<稿子>/ 下的 样式-<页>.json（工程目录 dir、对应关系、已有结论）和 组合-<页>.json；截图放 图-<页>/预览。
 每个子界面、页签（界面@页签）、代码切的状态（界面#控件）都要比过：能自动比的写进 样式-<页>.json 的 pairs；只能看图比的、稿子没画的，
-看过以后在 looked 写 {"名字": "结论和依据"}，名字照 uncompared 里的抄；看出问题就写“要改：……”，改好之前不算通过。没着落的算没通过。suggest 是脚本猜的对应画板。
+看过以后在 looked 写 {"名字": "结论和依据"}，名字照 uncompared 里的抄，没对应界面的画板也在里面；看出问题就写“要改：……”，改好之前不算通过。没着落的算没通过。suggest 是脚本猜的对应画板。
 验收通过以后界面又改了会影响功能的地方，对应条目要重验（见 ux_retest.py）。
-样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来。
-HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有。
+样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来；“稿子原图”是取不到原图、只比了名字。
+drafted 表示对应关系是脚本猜的，核对 pairs 后删掉，删之前不算通过。
+HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有；没有代码可查的写 {"skip": "原因"}。
 最后出验收报告（acceptance，说明见 ux_report.py）：changed 是样子和上次确认过的不同的控件，moved 是和稿子错开几像素的，都要看一眼，但不算没通过。
 退出码：0 没有要处理的；1 有问题，或有一步没跑成。
 """
@@ -29,7 +30,8 @@ import ux_style  # noqa: E402
 import workspace  # noqa: E402
 
 
-short = ux_retest.short
+ORIGINAL = "稿子原图"  # known 里的名字
+short, called = ux_retest.short, ux_retest.called
 
 
 def coverage(folder, config, layout, done):
@@ -49,7 +51,8 @@ def coverage(folder, config, layout, done):
         label = f"{pair.get('as') or name}·{re.split('[-—、]', one['board'])[-1]}"
         if not one["data"]:
             wanted.append(label)
-        ui, todo = job.get("ui", name), [job.get("ui", name), *(m["ui"] for m in job.get("mount", []))]
+        ui = called(job.get("ui", name))
+        todo = [ui, *(called(m["ui"]) for m in job.get("mount", []))]
         if ui in mains:
             main = mains[ui]["mhxy_data"]["MainMap"]
             for group in ux_preview.pages(main):
@@ -86,9 +89,16 @@ def summary(checked, preview, styled, known, missed=()):
             else:
                 problems.append(f"{name} 缺图：{image}")
     if missed:
-        problems.append(f"{len(missed)} 个子页面没和稿子比过：{'、'.join(missed)}；稿子画了的写进 pairs，看图比过的、稿子没画的，把结论写进 looked")
+        problems.append(f"{len(missed)} 个子页面或画板没和稿子比过：{'、'.join(missed)}；稿子画了的写进 pairs，看图比过的、稿子没画的，把结论写进 looked")
     if styled["open"]:
         problems.append(f"和稿子有 {styled['open']} 条差异没处理，见 {styled['report']}")
+    if asked := styled.get("waiting"):
+        problems.append(f"{len(asked)} 条差异还是“待确认”，要有人定：{'；'.join(asked)}")
+    if unsure := styled.get("unsure"):
+        if ORIGINAL in known:
+            waiting[ORIGINAL] = known[ORIGINAL]
+        else:
+            problems.append(f"{unsure}，这些图只比了名字，不算比过；处理后重跑，确实取不到的在 known 写 {ORIGINAL} 的原因")
     return {"ok": not problems, "files": checked["files"], "shots": len(preview.get("shots", {})), "problems": problems, "known": waiting,
             "waiting": styled.get("waiting", []), "uncompared": list(missed),
             "notes": checked["notes"] + styled["warnings"], "report": styled["report"]}
@@ -99,8 +109,10 @@ def code_check(config, root, page):
     code = config.get("code") or {}
     if page != "HT":
         return [], {}, []
-    if not code.get("files"):
-        return [], {}, ["没查代码用到的控件：PC 的界面代码写好后，在 样式-HT.json 加 code（格式见 ux_verify.py 开头）"]
+    if why := str(code.get("skip") or "").strip():
+        return [], {}, [f"没查代码用到的控件：{why}"]
+    if not (code.get("files") and code.get("pc")):
+        return ["没查代码用到的控件互通端有没有：在 样式-HT.json 的 code 写 pc 和 files（格式见 ux_verify.py 开头），没有代码可查的写 skip 和原因"], {}, []
     problems, known = [], {}
     for text in ux_code.check(code["pc"], config["dir"], [root / f for f in code["files"]])["problems"]:
         why = next((v for k, v in (code.get("known") or {}).items() if k and all(re.search(rf"(?<![\w.]){re.escape(w)}(?![\w])", text) for w in k.split())), None)
@@ -112,13 +124,13 @@ def code_check(config, root, page):
 
 
 def first_draft(args, key, folder, page, layout):
-    """第一次自查时自动写出 样式-<页>.json 初稿，返回 (配置, 没找到画板的界面)。"""
+    """第一次自查时自动写出 样式-<页>.json 初稿，返回配置。"""
     data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
     boards, nodes = ux_accept.select_page(data, page)
     pairs, missing = ux_style.guess(args.dir, boards, nodes, (data.get("components") or {}, data.get("componentSets") or {}), layout)
-    config = {"dir": str(args.dir), "pairs": pairs, "decisions": {}}
+    config = {"drafted": {"missing": missing}, "dir": str(args.dir), "pairs": pairs, "decisions": {}}
     workspace.atomic_write(folder / f"样式-{page}.json", json.dumps(config, ensure_ascii=False, indent=1).encode("utf-8"))
-    return config, missing
+    return config
 
 
 def suggest(args, key, config, page, layout, missed):
@@ -152,18 +164,17 @@ def run(args):
     def read(name):
         path = folder / f"{name}-{page}.json"
         return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-    config, drafted = read("样式"), None
+    config = read("样式")
+    if not ux_prefab.grids(root, page):
+        raise ux.UxError(f"{root} 里没有九宫表 share/ui_data/infovstylegrid_share.py，尺寸检查会大量误报；--root 要指向完整的项目")
     if not config:
         if not args.dir:
             raise ux.UxError(f"还没有 样式-{page}.json：加 --dir <界面工程目录>，会自动写出对应关系的初稿")
-        config, missing = first_draft(args, key, folder, page, read("组合"))
-        drafted = {"pairs": [f"{p['ui']} → {p['board']}" for p in config["pairs"]], "missing": missing}
-        if not config["pairs"]:
-            raise ux.UxError(f"一个界面都没自动对上，自己在 样式-{page}.json 的 pairs 里写，格式见 ux-accept.md")
+        config = first_draft(args, key, folder, page, read("组合"))
+    if not config.get("pairs"):
+        raise ux.UxError(f"样式-{page}.json 里没有对应关系，自动对的也没找到；自己在 pairs 里写，格式见 ux-accept.md")
     if not config.get("dir"):
         raise ux.UxError(f"样式-{page}.json 里要写 dir（界面工程目录）")
-    if not ux_prefab.grids(root, page):
-        raise ux.UxError(f"{root} 里没有九宫表 share/ui_data/infovstylegrid_share.py，尺寸检查会大量误报；--root 要指向完整的项目")
     checked = ux_prefab.check(config["dir"], root=root)
     missing_controls, settled, note = code_check(config, root, page)
     checked = {**checked, "problems": checked["problems"] + missing_controls, "notes": checked["notes"] + note}
@@ -178,11 +189,16 @@ def run(args):
     preview = ux_preview.shots(config["dir"], folder / f"图-{page}" / "预览", jobs, tests + packs, args.seconds, outside)
     styled = ux_style.run(args)
     missed, unused = coverage(config["dir"], config, read("组合"), styled["pairs"])
+    looked, blank = config.get("looked") or {}, styled["unpaired"]
+    missed, unused = missed + [b for b in blank if b not in looked], [k for k in unused if k not in blank]
     result = summary(checked, preview, styled, config.get("known") or {}, missed)
     if wrong := [f"{k}（{v[3:].strip()}）" for k, v in (config.get("looked") or {}).items() if v.startswith("要改：")]:
         result["problems"].append(f"看图发现 {len(wrong)} 处要改：{'；'.join(wrong)}；改完把 looked 里的“要改：”换成新结论")
         result["ok"] = False
     result["notes"] += [f"looked 里没用到，可以删：{'、'.join(unused)}"] if unused else []
+    if gone := styled["stale_decisions"]:
+        result["notes"].append(f"decisions 里 {len(gone)} 条对应的差异已经没了，可以删：{'、'.join(gone[:5])}{'……全部编号看 ux_style.py 输出的 stale_decisions' if len(gone) > 5 else ''}")
+    result["notes"] = [t for t in result["notes"] if not re.search("^画板“.*”没有对应的 prefab$|，(缺的|图片)只比名字$", t)]  # 已经算进问题或 looked
     if not missed:  # 每个子页面都有着落了，不再重复提醒
         result["notes"] = [t for t in result["notes"] if not re.search("这些页签没和稿子比过|没有稿子数据可比|没找到对得上的窗口", t)]
     retest = ux_retest.check(folder, page, root)
@@ -197,9 +213,9 @@ def run(args):
         result["notes"] += compared["not_compared"]
     except (ux.UxError, ImportError, OSError, ValueError) as error:  # 报告出不来不影响自查结论
         result["notes"].append(f"没出成验收报告：{error}")
-    if drafted:  # 猜的对应关系没人看过，不能直接算通过
-        result = {**result, "ok": False, "drafted": drafted}
-        result["problems"].insert(0, f"样式-{page}.json 是自动写的初稿：核对 drafted 里的对应关系，missing 里稿子画了的补上，再跑一次")
+    if "drafted" in config:  # 猜的对应关系没人看过，不能算通过
+        result = {**result, "ok": False, "drafted": {"pairs": [f"{p['ui']} → {p['board']}" for p in config["pairs"] if p.get("ui")], **(config["drafted"] or {})}}
+        result["problems"].insert(0, f"样式-{page}.json 是自动写的初稿：核对 drafted 里的对应关系，missing 里稿子画了的补上，再删掉文件里的 drafted 重跑")
     return result
 
 

@@ -45,13 +45,18 @@ def restore(kept):
             {(path(w), state): parts for w, state, parts in kept["states"]})
 
 
+def called(text):
+    """组合-<页>.json 里界面可以写短名或文件名，统一成短名。"""
+    return short(text) if re.match(r"M?\d", text) or text.endswith(".mhprefab") else text
+
+
 def related(pairs, layout, references):
     """{画板: 用到的界面短名}：拼在窗口里的、界面里引用的子面板都算。"""
     result = {}
     for pair in pairs:
         name = pair.get("ui") or short(pair.get("prefab", ""))
         job = layout.get(name) or {}
-        todo, own = [job.get("ui", name), *(m["ui"] for m in job.get("mount", []))], result.setdefault(pair["board"], set())
+        todo, own = [called(u) for u in (job.get("ui", name), *(m["ui"] for m in job.get("mount", [])))], result.setdefault(pair["board"], set())
         while todo:
             one = todo.pop()
             if one not in own:
@@ -61,13 +66,13 @@ def related(pairs, layout, references):
 
 
 def changed(items, boards, record, now, codes, done=()):
-    """对比并更新 record，返回 (要重验的 {条目: [原因]}, 代码没直接用到的改动)。
+    """对比并更新 record，返回 (要重验的 {条目: [原因]}, 代码没直接用到的改动, 通过以后才登记的界面)。
 
     record 是 {"items": {条目: {界面: 摘要}}, "kept": {摘要: 功能设置}}；now 是 {界面: 功能设置}；codes 是 {界面: [用到它的代码]}。
     """
     marks = {name: hashlib.sha256(json.dumps(one, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16] for name, one in now.items()}
     old, kept, again, notes, seen = record.get("items", {}), record.get("kept", {}), {}, [], {}
-    fresh = {}
+    fresh, late = {}, {}
     for item in items:
         number = item["id"]
         if item.get("result") not in PASSED:
@@ -75,7 +80,10 @@ def changed(items, boards, record, now, codes, done=()):
         if number not in old or number in done:
             fresh[number] = {name: marks[name] for name in sorted(boards.get(item["board"], ())) if name in marks}
             continue
-        fresh[number] = old[number]
+        more = {name: marks[name] for name in sorted(boards.get(item["board"], ())) if name in marks and name not in old[number]}
+        fresh[number] = {**old[number], **more}  # 通过以后才登记的界面，从现在的样子开始跟踪
+        for name in more:
+            late.setdefault(name, []).append(number)
         for name, mark in old[number].items():
             if mark == marks.get(name):
                 continue
@@ -87,7 +95,7 @@ def changed(items, boards, record, now, codes, done=()):
     record["items"] = fresh
     kept = {**kept, **{marks[name]: now[name] for name in now}}
     record["kept"] = {mark: kept[mark] for marks_ in fresh.values() for mark in marks_.values()}
-    return {k: v for k, v in again.items() if v}, list(dict.fromkeys(notes))
+    return {k: v for k, v in again.items() if v}, list(dict.fromkeys(notes)), late
 
 
 def at_revision(folder, revision):
@@ -125,10 +133,12 @@ def check(folder, page, root, since=None, done=()):
         changed(items, boards, record, at_revision(project, since), {})
     elif not record:
         result["notes"].append("第一次记录：以现在的界面当验收时的界面。验收之后界面改过的，用 ux_retest.py --from <验收时的版本> 重新记")
-    texts = ux_prefab.loaders(root)
-    codes = {n: texts.get(re.sub(r"^M(?=\d)", "", f.name), []) for n, f in files.items()}
+    mounts = [(files[p].name, files[c].name) for job in read("组合").values() if (p := called(job.get("ui", ""))) in files
+              for m in job.get("mount", []) if (c := called(m["ui"])) in files]
+    codes = ux_prefab.users({files[n].name: d for n, d in loaded.items()}, ux_prefab.loaders(root), mounts)
+    codes = {n: codes.get(f.name, []) for n, f in files.items()}
     before = json.dumps(record, sort_keys=True)
-    again, notes = changed(items, boards, record, now, codes, done)
+    again, notes, late = changed(items, boards, record, now, codes, done)
     if since or json.dumps(record, sort_keys=True) != before:
         workspace.atomic_write(folder / f"验收界面-{page}.json", json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     titles = {i["id"]: i["title"] for i in items}
@@ -137,6 +147,7 @@ def check(folder, page, root, since=None, done=()):
         for one in dict.fromkeys(why):
             result["why"].setdefault(one, []).append(number)
     result["notes"] += [f"代码没直接用到，没要求重验：{n}" for n in notes]
+    result["notes"] += [f"{'、'.join(numbers)} 通过以后才登记 {name}，从现在的样子开始跟踪；登记之前改过的查不到" for name, numbers in late.items()]
     if loose := sorted({i["board"] for i in items if i.get("result") in PASSED} - {b for b, names in boards.items() if names & files.keys()}):
         result["notes"].append(f"这些画板在 样式-{page}.json 的 pairs 里没有对应界面，界面改了不会提醒重验：{'、'.join(loose)}")
     return result

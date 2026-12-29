@@ -109,7 +109,7 @@ def test_verify_known_controls(tmp_path, monkeypatch):
     config = {"dir": "d", "code": {"pc": "p", "files": ["a.py"], "known": {"Shop imgBack": "只有 PC 走到"}}}
     problems, known, _ = v.code_check(config, tmp_path, "HT")
     assert problems == ["a.py Shop 用到 imgBack2，互通端没有"] and list(known.values()) == ["只有 PC 走到"]
-    assert v.code_check({}, tmp_path, "HT")[2] and v.code_check({}, tmp_path, "PC") == ([], {}, [])
+    assert v.code_check({}, tmp_path, "HT")[0] and v.code_check({}, tmp_path, "PC") == ([], {}, [])
 
 
 # ---------- ux_testfiles ----------

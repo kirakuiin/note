@@ -147,11 +147,44 @@ def test_first_run_drafts_pairs_and_never_passes(setup, tmp_path, monkeypatch, c
         capsys.readouterr()
         v.main([*args, *more])
         return json.loads(capsys.readouterr().out)
-    assert "--dir" in go()["error"]
     assert "九宫表" in go("--dir", str(ui))["error"]  # 项目不完整时不出一堆误报
-    (folder / "样式-PC.json").unlink()
+    assert not (folder / "样式-PC.json").exists()
     monkeypatch.setattr(p, "grids", lambda *a: {"a": [1, 1, 1, 1]})
     first = go("--dir", str(ui))
     assert first["drafted"] == {"pairs": [f"Dialog_Shop → {pairs[0]['board']}"], "missing": ["Panel_Other"]}
     assert not first["ok"] and "初稿" in first["problems"][0]
-    assert "drafted" not in go()  # 第二次用已有的，不覆盖
+    again = go()  # 没人核对过，重跑也不算通过
+    assert again["drafted"] == first["drafted"] and not again["ok"]
+    source = folder / "样式-PC.json"
+    config = json.loads(source.read_text(encoding="utf-8"))
+    del config["drafted"]
+    source.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    done = go()
+    assert "drafted" not in done and not any("初稿" in t for t in done["problems"])
+    source.unlink()
+    assert "--dir" in go()["error"]
+
+
+def test_unfinished_checks_are_problems():
+    checked = {"problems": [], "files": 1, "notes": []}
+    styled = {"open": 0, "report": "r", "warnings": [], "waiting": ["Shop 标题：等策划"], "unsure": "稿子原图没取全（HTTP 401）"}
+    got = v.summary(checked, {"shots": {}}, styled, {})
+    assert not got["ok"] and "待确认" in got["problems"][0] and "只比了名字" in got["problems"][1]
+    got = v.summary(checked, {"shots": {}}, {**styled, "waiting": []}, {"稿子原图": "没有权限"})
+    assert got["ok"] and got["known"] == {"稿子原图": "没有权限"}
+
+
+def test_mobile_page_must_say_which_code_to_check(tmp_path):
+    assert v.code_check({}, tmp_path, "PC") == ([], {}, [])
+    for code in ({}, {"files": ["a.py"]}):  # 缺 pc 也说清楚，不抛 KeyError
+        assert "code" in v.code_check({"code": code}, tmp_path, "HT")[0][0]
+    assert "没有界面代码" in v.code_check({"code": {"skip": "没有界面代码"}}, tmp_path, "HT")[2][0]
+
+
+def test_rule_without_control_does_not_apply():
+    found = [{"id": f"S{i}", "kind": "位置或尺寸不同", "name": f"图{i}", "draft": "", "actual": "", "where": "A"} for i in range(7)]
+    rule = {"prefab": "Shop", "kind": "位置", "result": "不是问题", "note": "x"}
+    decisions, told = s.settled_by_rules({"rules": [rule]}, [{"prefab": "Shop", "found": found}])
+    assert decisions == {} and "太宽" in told[0] and "7 处" in told[0]
+    decisions, told = s.settled_by_rules({"rules": [{**rule, "name": "图"}]}, [{"prefab": "Shop", "found": found}])
+    assert len(decisions) == 7 and "7 处、1 个界面" in told[0]

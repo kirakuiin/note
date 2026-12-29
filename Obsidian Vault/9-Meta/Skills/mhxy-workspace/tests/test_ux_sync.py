@@ -128,3 +128,28 @@ def test_update_stops_when_both_sides_changed(folder, fake, monkeypatch):
     monkeypatch.setattr(s, "svn_ok", lambda *a, **k: pytest.fail("不该拉取"))
     with pytest.raises(s.ux.UxError, match="本地也改了"):
         s.update(folder, folder)
+
+
+def test_update_reports_root_and_removed_state_override():
+    old, new = ui(("Image", "A", {})), ui(("Image", "A", {}))
+    old["mhxy_data"]["MainMap"]["CloseBtn"] = 1
+    problems, _ = s.compare(old, new, ["self.imgA"])
+    assert len(problems) == 1 and "关闭按钮" in problems[0]  # 最外层没有名字，也要报
+    old, new = (ui(("Image", "Done", {"Hided": 1}), Wait=one) for one in ({"Image|Done": {"Hided": 0}}, {}))
+    problems, _ = s.compare(old, new, ['self.imgDone; self.status("Wait")'])
+    assert len(problems) == 1 and "从显示变成隐藏" in problems[0]  # 状态里不写了，就看控件自己的
+
+
+def test_pull_checks_unsaved_and_conflicts(folder, fake, monkeypatch):
+    said = {"text": b"Updating '.':\r\nU    a.mhprefab\r\nUpdated to revision 2.\r\n"}
+    monkeypatch.setattr(s, "svn_ok", lambda *a, **k: said["text"])
+    s.pull(folder)
+    for line in (b"C    a.mhprefab", b"   C b.mhprefab"):
+        said["text"] = line + b"\r\n"
+        with pytest.raises(s.ux.UxError, match="冲突.*mhprefab"):
+            s.pull(folder)
+    fake["documents"] = [{"path": "OtherM1x.nxgui/a.mhprefab", "is_modified": True}, {"path": "M1x.nxgui/M1x_Panel_A_UI.mhprefab", "is_modified": True}]
+    monkeypatch.setattr(s, "svn_ok", lambda *a, **k: pytest.fail("不该拉取"))
+    with pytest.raises(s.ux.UxError, match="没保存") as error:
+        s.pull(folder)
+    assert "/a.mhprefab" not in str(error.value)
