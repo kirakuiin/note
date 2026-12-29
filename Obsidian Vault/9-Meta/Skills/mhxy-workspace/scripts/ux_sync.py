@@ -213,12 +213,25 @@ def working(data):
 
 def compare(old, new, codes):
     """两版界面之间影响功能的差异：(代码用到的, 代码没直接用到的)。"""
-    (a, x), (b, y) = working(old), working(new)
+    return differ(working(old), working(new), codes)
+
+
+def differ(old, new, codes):
+    """同 compare，参数是 working() 的结果。"""
+    (a, x), (b, y) = old, new
     problems, notes = [], []
 
-    def tell(name, text):
-        used = any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", c) for c in codes)
-        (problems if used else notes).append(text)
+    def used(name):
+        return bool(name) and any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", c) for c in codes)
+
+    def tell(name, text, sure=False):
+        (problems if sure or used(name) else notes).append(text)
+
+    def by_state(where):  # 显隐由外层的状态决定的，按各状态的结果比，不看默认值
+        return any(where[:len(w)] == w and any(coded(n) == where[len(w):] for n in parts) for (w, s), parts in x.items() if s == "base" and (w, s) in y)
+
+    def coded(name):  # 状态里的写法 "Panel|A->Image|B" 换成代码里的名字
+        return tuple(ux_code.PREFIX.get(p.partition("|")[0], "?") + p.partition("|")[2] for p in name.split("->"))
 
     def show(where):
         return ".".join(where) or "最外层"
@@ -231,7 +244,7 @@ def compare(old, new, codes):
     for where in b:
         before = a.get(where) or next((a[w] for w in gone if where and w[-1] == where[-1]), None)
         for field, word in WORKING.items() if before else ():
-            if before[field] != b[where][field]:
+            if before[field] != b[where][field] and not (field == "Hided" and by_state(where)):
                 tell(where[-1] if where else "", f"{show(where)} 的{word}（{field}）从 {before[field]} 变成 {b[where][field]}")
     for (where, state), parts in x.items():
         if where not in b:
@@ -243,7 +256,9 @@ def compare(old, new, codes):
         was = {**x.get((where, "base"), {}), **parts}
         for name in {**was, **now}:
             if bool(was.get(name)) != bool(now.get(name)):
-                tell(state, f"{show(where)} 的状态 {state} 里，{name} 从{'隐藏' if was.get(name) else '显示'}变成{'隐藏' if now.get(name) else '显示'}")
+                # 默认状态只在代码不切这组状态时才看得到
+                still = state == "base" and used(coded(name)[-1]) and not any(used(s) for w, s in y if w == where and s != "base")
+                tell("" if state == "base" else state, f"{show(where)} 的状态 {state} 里，{name} 从{'隐藏' if was.get(name) else '显示'}变成{'隐藏' if now.get(name) else '显示'}", still)
     return problems, notes
 
 

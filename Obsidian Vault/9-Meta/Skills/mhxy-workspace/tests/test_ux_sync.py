@@ -114,6 +114,15 @@ def test_update_reports_moved_removed_and_states():
                         "最外层 的状态 Wait 里，Image|Done 从显示变成隐藏", "最外层 的状态 Gone 没了"]
 
 
+def test_update_judges_visibility_by_states():
+    def one(hided, **states):
+        return ui(("Image", "Done", {"Hided": hided}), base={"Image|Done": {"Hided": hided}}, **states)
+    old, new = one(0, Wait={"Image|Done": {"Hided": 1}}), one(1, Wait={})
+    problems, notes = s.compare(old, new, ['self.imgDone; self.status("Wait")'])
+    assert problems == [] and "状态 base" in notes[0]  # 代码会切状态，切完和原来一样
+    assert "状态 base" in s.compare(old, new, ["self.imgDone.set_text(1)"])[0][0]  # 代码不切状态，看到的就是默认值
+
+
 def test_update_stops_when_both_sides_changed(folder, fake, monkeypatch):
     fake["status"] = entry("M1x_Panel_A_UI.mhprefab", "modified", True)
     monkeypatch.setattr(s, "svn_ok", lambda *a, **k: pytest.fail("不该拉取"))

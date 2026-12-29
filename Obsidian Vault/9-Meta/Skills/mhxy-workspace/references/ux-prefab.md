@@ -100,6 +100,6 @@ python "<skill>/scripts/ux_verify.py" --root "<项目>" --link "<链接>" --page
 2. 把文件清单、配置改动、提交说明（格式见 [svn-commit.md](svn-commit.md)，不带 `finish`）给用户确认；确认后加 `--apply` 写配置，再用 `mcp__openforge__svn` 提交清单里的文件，或由用户在编辑器里提交。
 3. 等系统同步完（几分钟，会通知用户），跑 `ux_sync.py check --root "<项目>" --dir "<工程>"`，`problems` 为空才算完。缺图的重做第 1、2 步。
 
-别人（拼接、GUI）改过工程后，用 `ux_sync.py update --root "<项目>" --dir "<工程>"` 拉取，不直接 `svn update`。`problems` 是代码用到的控件变了点击、显隐、层级或名字，会让功能失效：先弄清是不是有意改的，再决定改界面还是改代码；已经拉取过的加 `--from <拉取前的版本>` 补查。
+别人（拼接、GUI）改过工程后，用 `ux_sync.py update --root "<项目>" --dir "<工程>"` 拉取，不直接 `svn update`。`problems` 是代码用到的控件变了点击、显隐、层级或名字，会让功能失效：先弄清是不是有意改的，再决定改界面还是改代码；已经拉取过的加 `--from <拉取前的版本>` 补查。拉取后重跑 `ux_verify.py`，已验收的条目受影响会列出来重验。
 
 以后改界面只提交工程，不直接改 `_test`，提交后再跑一次 `check`。

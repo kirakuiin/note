@@ -4,6 +4,7 @@
 读工作区 figma/<稿子>/ 下的 样式-<页>.json（工程目录 dir、对应关系、已有结论）和 组合-<页>.json；截图放 图-<页>/预览。
 每个子界面、页签（界面@页签）、代码切的状态（界面#控件）都要比过：能自动比的写进 样式-<页>.json 的 pairs；只能看图比的、稿子没画的，
 看过以后在 looked 写 {"名字": "结论和依据"}，名字照 uncompared 里的抄；看出问题就写“要改：……”，改好之前不算通过。没着落的算没通过。suggest 是脚本猜的对应画板。
+验收通过以后界面又改了会影响功能的地方，对应条目要重验（见 ux_retest.py）。
 样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来。
 HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有。
 最后出验收报告（acceptance，说明见 ux_report.py）：changed 是样子和上次确认过的不同的控件，moved 是和稿子错开几像素的，都要看一眼，但不算没通过。
@@ -22,13 +23,13 @@ import ux_code  # noqa: E402
 import ux_prefab  # noqa: E402
 import ux_preview  # noqa: E402
 import ux_report  # noqa: E402
+import ux_retest  # noqa: E402
 import ux_split as ux  # noqa: E402
 import ux_style  # noqa: E402
 import workspace  # noqa: E402
 
 
-def short(name):
-    return re.sub(r"^M?\d*[^_]*_|_UI$", "", Path(name).stem)
+short = ux_retest.short
 
 
 def coverage(folder, config, layout, done):
@@ -184,6 +185,10 @@ def run(args):
     result["notes"] += [f"looked 里没用到，可以删：{'、'.join(unused)}"] if unused else []
     if not missed:  # 每个子页面都有着落了，不再重复提醒
         result["notes"] = [t for t in result["notes"] if not re.search("这些页签没和稿子比过|没有稿子数据可比|没找到对得上的窗口", t)]
+    retest = ux_retest.check(folder, page, root)
+    result["problems"] += ux_retest.told(retest)
+    result["ok"] = not result["problems"]
+    result["notes"] += retest["notes"]
     result["suggest"] = suggest(args, key, config, page, read("组合"), missed)
     result["known"].update(settled)
     try:

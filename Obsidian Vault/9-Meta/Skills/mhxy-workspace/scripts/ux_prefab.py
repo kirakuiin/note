@@ -220,7 +220,7 @@ def linshi_left(files, root):
 def loaders(root):
     """{界面文件名: 加载它的界面代码}。互通端和 PC 共用代码，代码里写的是 PC 的名字。"""
     found = {}
-    for path in sorted((Path(root) / "westworld/ui_msg").rglob("*.py")):
+    for path in sorted(p for d in ("westworld/ui_msg", "gameplay/ui_msg") for p in (Path(root) / d).rglob("*.py")):
         text = path.read_bytes()
         if b".mhprefab" in text:
             text = text.decode("utf-8", "replace")

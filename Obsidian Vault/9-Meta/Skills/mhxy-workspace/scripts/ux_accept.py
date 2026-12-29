@@ -320,13 +320,19 @@ def run(args):
     if errors:
         return {"ok": False, "error": f"{len(errors)} 处没通过核对", "problems": errors}
     check_lock(doc["items"], folder / f"验收-{page}.lock.json", args.lock)
+    import ux_retest  # 它间接用到本模块，放在开头会循环引用
+    retest = ux_retest.check(folder, page, root)
+    for item in doc["items"]:  # 只改文档里的显示，JSON 里的结论不动
+        if item["id"] in retest["retest"]:
+            why = "；".join(w for w, numbers in retest["why"].items() if item["id"] in numbers)
+            item.update(result="未验", note=f"原来是“{item['result']}”，之后界面改了，要重验：{why}")
     scope = doc.get("scope") or list(boards)
     shown = {i["board"] for i in doc["items"] if expanded(i)}  # 没有展开条目的画板不用裁图
     pictures = crop({b: boards[b] for b in boards if b in shown}, nodes, cache, folder / f"图-{page}", f"图-{page}", data)
     report = folder / f"验收-{page}.md"
     workspace.atomic_write(report, render(doc, data, key, page, boards, pictures,
                                              ux_effect.references(folder, page), ux_effect.state(folder, page)).encode("utf-8"))
-    return {"report": str(report), "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
+    return {"report": str(report), "retest": retest["retest"], "notes": retest["notes"], "items": len(doc["items"]), "locked": (folder / f"验收-{page}.lock.json").is_file(),
             "results": dict(Counter(i.get("result", "未验") for i in doc["items"])),
             "effect": ux_effect.state(folder, page) or "已用 GUI 效果图", "not_in_scope": [ux.names(boards[b]) for b in boards if b not in scope]}
 
