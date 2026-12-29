@@ -24,7 +24,8 @@ function menu(){list.replaceChildren(...[-1,...D.items.keys()].map(i=>{const x=D
  if(x){const w=x.controls.filter(c=>c.changed).length,m=x.controls.filter(c=>c.moved&&!c.changed).length;b.append($("small",{className:w?"bad":"",textContent:[w&&`改动 ${w}`,x.open.length&&`差异 ${x.open.length}`,m&&`错开 ${m}`].filter(Boolean).join("，")||"没发现改动或错开"}))}return b}))}
 function overview(){const open=D.items.reduce((n,x)=>n+x.open.length,0),out=[$("h2",{textContent:"总览"}),$("p",{textContent:`对照了 ${D.items.length} 组画面，还有 ${open} 处差异没定论。`})];
  if(D.changed.length)out.push($("h3",{textContent:`和上次确认过的样子不同（${D.changed.length}）`}),table(["界面","控件","情况"],D.changed.map(c=>row([c.ui,c.control,c.moved?`挪了 右 ${c.moved[0]}、下 ${c.moved[1]} 像素`:"样子变了"]))));
- if(D.uncompared.length)out.push($("h3",{textContent:`没和稿子比过的界面（${D.uncompared.length}）`}),lines(D.uncompared));
+ if(D.uncompared.length)out.push($("h3",{textContent:`没和稿子比过的子页面（${D.uncompared.length}）`}),lines(D.uncompared));
+ const l=Object.entries(D.looked);if(l.length)out.push($("h3",{textContent:`看图比过、稿子没画的子页面（${l.length}）`}),table(["子页面","结论"],l.map(row)));
  if(D.missing.length)out.push($("h3",{textContent:"没比成的"}),lines(D.missing));
  const s=Object.entries(D.sources);if(s.length)out.push($("h3",{textContent:"用图来源"}),table(["来源","张数"],s.map(([k,v])=>row([k,v.count]))));
  const t=(D.sources["临时图"]||{names:[]}).names;if(t.length)out.push($("h3",{className:"bad",textContent:"提测前要换掉的临时图"}),lines(t));return out}

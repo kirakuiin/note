@@ -958,6 +958,8 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
         reports.append({"prefab": title, "board_id": pair["board"], "real": f"图-{page}/预览/{shot_name(pair.get('ui') or title)}{shown}.png", "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
                         "items": len(draft), "matched": sum(1 for m in match(draft, controls) if m[1]), "skin": top.get("Filename"),
                         "skinned": skinned, "dynamic": dynamic, "found": found, "picture": picture})
+        reports[-1]["pair"], reports[-1]["shown"] = pair, shown.lstrip("@")
+        reports[-1]["data"] = len(draft) >= FEW and 2 * reports[-1]["matched"] >= len(draft)  # 对上不到一半，说明稿子里贴的是图
         reports[-1]["place"] = rect(window, ux.position(board))
         reports[-1]["controls"] = [{"path": c["path"], "type": c["type"], "rect": c["rect"]} for c in controls if not c["hidden"]]
         windows.append((pair["board"], board, window, folder / f"图-{page}" / "预览" / f"{shot_name(pair.get('ui') or title)}{shown}.png"))
@@ -986,11 +988,11 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
     return decisions
 
 
-def guess(folder, boards, nodes, components, layout=None):
+def guess(folder, boards, nodes, components, layout=None, only=()):
     """给工程里每个界面找对应的画板和窗口，返回 (pairs, 没找到的界面)。同一个界面对上几个画板时都写上，用 as 区分。"""
     layout, pairs, missing = layout or {}, [], []
-    mounted = {m["ui"] for one in layout.values() for m in one.get("mount", [])} | {one.get("ui") for one in layout.values()}
-    jobs, _ = ux_preview.plan(folder, layout)
+    mounted = set() if only else {m["ui"] for one in layout.values() for m in one.get("mount", [])} | {one.get("ui") for one in layout.values()}
+    jobs, _ = ux_preview.plan(folder, layout, only)
     for job in jobs:
         if job["name"] in mounted:
             continue  # 拼在别的窗口里一起比
@@ -1061,6 +1063,8 @@ def run(args):
     return {"report": str(report), "prefabs": {r["prefab"]: {"frame": r["frame"], "items": r["items"], "matched": r["matched"],
             "differences": dict(Counter(f["kind"] for f in r["found"]))} for r in reports},
             "open": len(ids - set(decisions)),
+            "pairs": [{"pair": p, "board": ux.names(boards[p["board"]]), **next(({"data": r["data"], "shown": r["shown"]} for r in reports if r["pair"] is p), {"data": False, "shown": ""})}
+                      for p in config["pairs"]],
             "waiting": [f"{r['prefab']} {f['name'] or f['where']}：{decisions[f['id']]['note']}" for r in reports for f in r["found"]
                         if decisions.get(f["id"], {}).get("result") == "待确认"], "stale_decisions": sorted(set(config.get("decisions") or {}) - ids), "warnings": warnings}
 

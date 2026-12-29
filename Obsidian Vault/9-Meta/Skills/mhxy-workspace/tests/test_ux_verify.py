@@ -95,14 +95,25 @@ def test_layout_name_and_hide_show(setup, tmp_path, capsys):  # noqa: F811
     assert result["prefabs"]["商店"]["matched"] == result["prefabs"]["商店"]["items"]
 
 
-def test_lists_screens_never_compared(tmp_path):
+def test_lists_every_page_never_compared(tmp_path):
     def write(name, *children):
         main = control("Panel", "Main", 0, 0, 9, 9, children=list(children))
         (tmp_path / f"2026shop_{name}_UI.mhprefab").write_text(json.dumps({"objects": [], "mhxy_data": {"MainMap": main}}), encoding="utf-8")
-    for name in ("Dialog_A", "Panel_B", "Panel_C"):
-        write(name)
+    tab = [control("Panel", n, 0, 0, 90, 90, children=[], Hided=h) for n, h in (("One", 0), ("Two", 1))]
+    write("Dialog_A", *tab, control("Panel", "Row", 0, 95, 50, 20, children=[], Status3={"base": {}, "Done": {}}))
+    write("Panel_B")
+    write("Panel_C")
     layout = {"组合": {"ui": "Dialog_A", "mount": [{"ui": "Panel_B"}]}}
-    assert v.uncompared(tmp_path, {"pairs": [{"board": "1", "ui": "组合"}]}, layout) == ["Panel_C"]
+
+    def look(looked=None, data=True, **pair):
+        done = [{"pair": {"board": "1", "ui": "组合", **pair}, "board": "商店-主界面", "data": data, "shown": ""}]
+        return v.coverage(tmp_path, {"looked": looked or {}}, layout, done)
+    assert look() == (["Dialog_A@palTwo", "Dialog_A#PanelRow", "Panel_C"], [])
+    assert look(status=["Done"])[0] == ["Dialog_A@palTwo", "Panel_C"]
+    assert look(data=False)[0][0] == "组合·主界面"
+    assert look({"Panel_C": "稿子没画", "Dialog_A#PanelRow": "看过", "旧界面": "看过"}) == (["Dialog_A@palTwo"], ["旧界面"])
+    with pytest.raises(ux.UxError):
+        look({"Panel_C": " "})
 
 
 def test_missing_highlight_is_reported():

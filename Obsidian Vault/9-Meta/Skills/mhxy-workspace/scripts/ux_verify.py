@@ -2,6 +2,8 @@
 """做完界面后的一次性自查：结构检查、代码用到的控件、逐个加载截图、和稿子比对，汇总成一份结论。约一分半钟。
 
 读工作区 figma/<稿子>/ 下的 样式-<页>.json（工程目录 dir、对应关系、已有结论）和 组合-<页>.json；截图放 图-<页>/预览。
+每个子界面、页签（界面@页签）、代码切的状态（界面#控件）都要比过：能自动比的写进 样式-<页>.json 的 pairs；只能看图比的、稿子没画的，
+看过以后在 looked 写 {"名字": "结论和依据"}，名字照 uncompared 里的抄；看出问题就写“要改：……”，改好之前不算通过。没着落的算没通过。suggest 是脚本猜的对应画板。
 样式-<页>.json 的 known 写已知还缺的图：{"图名": "原因"}，不再算问题，但会一直列出来。
 HT 页的 code 写 {"pc": PC 工程目录, "files": [界面代码，相对项目], "known": {"类名 控件名": "原因"}}，查代码用到的控件互通端有没有。
 最后出验收报告（acceptance，说明见 ux_report.py）：changed 是样子和上次确认过的不同的控件，moved 是和稿子错开几像素的，都要看一眼，但不算没通过。
@@ -25,20 +27,47 @@ import ux_style  # noqa: E402
 import workspace  # noqa: E402
 
 
-def uncompared(folder, config, layout):
-    """工程里没和稿子比过的界面：没写在 pairs 里，也没拼进或嵌进比过的窗口。"""
-    files = {re.sub(r"^M?\d*[^_]*_|_UI$", "", f.stem): f for f in sorted(Path(folder).glob("*.mhprefab"))}
-    todo, seen = [], set()
-    for pair in config.get("pairs") or []:
-        name = pair.get("ui") or re.sub(r"^M?\d*[^_]*_|_UI$", "", Path(pair.get("prefab", "")).stem)
-        one = layout.get(name) or {"ui": name}
-        todo += [one.get("ui", name), *(m["ui"] for m in one.get("mount", []))]
-    while todo:
-        name = todo.pop()
-        if name in files and name not in seen:
-            seen.add(name)
-            todo += [re.sub(r"^M?\d*[^_]*_|_UI$", "", Path(n).stem) for _, n in ux_prefab.references(ux_prefab.load(files[name])[0])]
-    return [n for n in files if n not in seen]
+def short(name):
+    return re.sub(r"^M?\d*[^_]*_|_UI$", "", Path(name).stem)
+
+
+def coverage(folder, config, layout, done):
+    """每个界面、页签、状态和稿子比过没有。done 是 ux_style 报的每组对照：{"pair", "board", "data", "shown"}。
+
+    返回 (没比的名字, looked 里没用到的名字)。名字：界面；界面@页签；界面#控件（那组状态）；界面·画板（写了对应关系却没数据可比的）。
+    """
+    looked = config.get("looked") or {}
+    if bad := [k for k, v in looked.items() if not str(v or "").strip()]:
+        raise ux.UxError(f"looked 要写结论：{'、'.join(bad)}")
+    mains = {short(f.name): ux_prefab.load(f)[0] for f in sorted(Path(folder).glob("*.mhprefab"))}
+    seen, tabs, status, wanted = set(), set(), {}, []
+    for one in done:
+        pair = one["pair"]
+        name = pair.get("ui") or short(pair.get("prefab", ""))
+        job = layout.get(name) or {}
+        label = f"{pair.get('as') or name}·{re.split('[-—、]', one['board'])[-1]}"
+        if not one["data"]:
+            wanted.append(label)
+        ui, todo = job.get("ui", name), [job.get("ui", name), *(m["ui"] for m in job.get("mount", []))]
+        if ui in mains:
+            main = mains[ui]["mhxy_data"]["MainMap"]
+            for group in ux_preview.pages(main):
+                closed = {*job.get("hide", []), *(p for p in group if one["shown"] in group and p != one["shown"]), *(p for p in ux_preview.closed(main, group) if p not in job.get("show", []))}
+                tabs |= {(ui, p) for p in group if p not in closed}
+        while todo:
+            inner = todo.pop()
+            status.setdefault(inner, set()).update(pair.get("status", ()))
+            if inner in mains and inner not in seen:
+                seen.add(inner)
+                todo += [short(n) for _, n in ux_prefab.references(mains[inner])]
+    for name, data in mains.items():
+        main = data["mhxy_data"]["MainMap"]
+        if name not in seen:
+            wanted.append(name)
+        wanted += [f"{name}@{p}" for group in ux_preview.pages(main) for p in group if (name, p) not in tabs]
+        wanted += [f"{name}#{one['name']}" for one in ux_preview.states(main) if set(one["names"]) - status.get(name, set())]
+    wanted = list(dict.fromkeys(wanted))
+    return [w for w in wanted if w not in looked], [k for k in looked if k not in wanted]
 
 
 def summary(checked, preview, styled, known, missed=()):
@@ -55,6 +84,8 @@ def summary(checked, preview, styled, known, missed=()):
                 waiting[image] = known[image]
             else:
                 problems.append(f"{name} 缺图：{image}")
+    if missed:
+        problems.append(f"{len(missed)} 个子页面没和稿子比过：{'、'.join(missed)}；稿子画了的写进 pairs，看图比过的、稿子没画的，把结论写进 looked")
     if styled["open"]:
         problems.append(f"和稿子有 {styled['open']} 条差异没处理，见 {styled['report']}")
     return {"ok": not problems, "files": checked["files"], "shots": len(preview.get("shots", {})), "problems": problems, "known": waiting,
@@ -87,6 +118,25 @@ def first_draft(args, key, folder, page, layout):
     config = {"dir": str(args.dir), "pairs": pairs, "decisions": {}}
     workspace.atomic_write(folder / f"样式-{page}.json", json.dumps(config, ensure_ascii=False, indent=1).encode("utf-8"))
     return config, missing
+
+
+def suggest(args, key, config, page, layout, missed):
+    """没比过的界面和页签，去稿子里找最像的画板：[{"ui", "board", ...}]，核对后抄进 pairs。"""
+    if not any("#" not in m and "·" not in m for m in missed):
+        return []
+    data, _ = ux.load_file(key, Path(args.global_config).parent / "figma-cache", {})
+    boards, nodes = ux_accept.select_page(data, page)
+    extra = {}
+    for name in missed:
+        ui, _, tab = name.partition("@")
+        if tab:
+            main = ux_prefab.load(next(f for f in Path(config["dir"]).glob("*.mhprefab") if short(f.name) == ui))[0]["mhxy_data"]["MainMap"]
+            group = next(g for g in ux_preview.pages(main) if tab in g)
+            extra[name] = {"ui": ui, "hide": [p for p in group if p != tab], "show": [tab]}
+        elif "·" not in name and "#" not in name:
+            extra[name] = {"ui": ui}
+    found, _ = ux_style.guess(config["dir"], boards, nodes, (data.get("components") or {}, data.get("componentSets") or {}), {**layout, **extra}, list(extra))
+    return [{**p, "layout": extra[p["ui"]], "name": ux.names(boards[p["board"]])} for p in found]
 
 
 def run(args):
@@ -125,8 +175,16 @@ def run(args):
     jobs = split
     packs = [str(ux_preview.PACK)] if ux_preview.PACK.is_dir() else []
     preview = ux_preview.shots(config["dir"], folder / f"图-{page}" / "预览", jobs, tests + packs, args.seconds, outside)
-    result = summary(checked, preview, ux_style.run(args), config.get("known") or {},
-                     uncompared(config["dir"], config, read("组合")))
+    styled = ux_style.run(args)
+    missed, unused = coverage(config["dir"], config, read("组合"), styled["pairs"])
+    result = summary(checked, preview, styled, config.get("known") or {}, missed)
+    if wrong := [f"{k}（{v[3:].strip()}）" for k, v in (config.get("looked") or {}).items() if v.startswith("要改：")]:
+        result["problems"].append(f"看图发现 {len(wrong)} 处要改：{'；'.join(wrong)}；改完把 looked 里的“要改：”换成新结论")
+        result["ok"] = False
+    result["notes"] += [f"looked 里没用到，可以删：{'、'.join(unused)}"] if unused else []
+    if not missed:  # 每个子页面都有着落了，不再重复提醒
+        result["notes"] = [t for t in result["notes"] if not re.search("这些页签没和稿子比过|没有稿子数据可比|没找到对得上的窗口", t)]
+    result["suggest"] = suggest(args, key, config, page, read("组合"), missed)
     result["known"].update(settled)
     try:
         compared = ux_report.run(folder, page, uncompared=result["uncompared"])

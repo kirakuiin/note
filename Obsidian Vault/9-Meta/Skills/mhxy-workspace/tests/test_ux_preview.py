@@ -97,3 +97,16 @@ def test_contrast_marks_what_disappeared(tmp_path):
     found = v.contrast(tmp_path / "old", tmp_path / "new", ["x", "same", "none"], tmp_path / "out")
     assert found == {"x": [{"at": [200 - v.LEFT, 100 - v.TOP, 31, 21], "pixels": 31 * 21}]}
     assert (tmp_path / "out/x.png").is_file() and not (tmp_path / "out/same.png").exists()
+
+
+def test_each_state_gets_a_picture(tmp_path):
+    states = {"base": {}, "Open": {}, "Done": {}}
+    row = {"Type": "Panel", "Name": "Row", "Status3": states}
+    main = {"Type": "Dialog", "Status3": {"base": {}, "Lose": {}}, "ObjList": ["PanelBox", "ScrollPanelList"],
+            "PanelBoxMap": {"Type": "Panel", "Name": "Box", "ObjList": ["PanelRow"], "PanelRowMap": row},
+            "ScrollPanelListMap": {"Type": "ScrollPanel", "Name": "List", "ObjList": ["PanelItem"], "PanelItemMap": {**row, "Name": "Item"}}}
+    (tmp_path / "a.mhprefab").write_text(json.dumps({"mhxy_data": {"MainMap": main}}), encoding="utf-8")
+    jobs = v.each_state(tmp_path, [{"name": "A", "file": "a.mhprefab", "items": 2}, {"name": "B", "file": "none", "items": 2}])
+    assert [j["name"] for j in jobs] == ["A#列表", "A#=Lose", "A#PanelRow=Open", "A#PanelRow=Done"]
+    assert jobs[0]["listed"][0]["path"] == "" and jobs[0]["items"] == 2
+    assert jobs[2]["status"] == [{"path": "palBox.palRow", "names": ["Open"]}]

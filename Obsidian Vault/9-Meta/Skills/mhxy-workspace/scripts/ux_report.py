@@ -270,7 +270,7 @@ def run(folder, page, accept=False, uncompared=None):
     items = [{"title": title, "against": against, "size": draft.size, "draft": embed(draft), "real": embed(real), "both": embed(duotone(draft, real)), "open": left,
               "controls": [{**r, "path": brief(r["path"]), "changed": (title, r["path"]) in bad} for r in rated[title] if r["score"] < LOW or r["moved"] or (title, r["path"]) in bad]}
              for title, against, draft, real, _, left in found]
-    data = {"page": page, "project": Path(config.get("dir") or folder).name, "items": items, "missing": missing, "uncompared": uncompared,
+    data = {"page": page, "project": Path(config.get("dir") or folder).name, "items": items, "missing": missing, "uncompared": uncompared, "looked": config.get("looked") or {},
             "changed": [{**c, "control": brief(c["control"])} for c in changed], "sources": {k: {"count": len(v), "names": v if k == "临时图" else []} for k, v in used.items()}}
     target = folder / f"验收报告-{page}.html"
     text = PAGE.read_text(encoding="utf-8").replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"))

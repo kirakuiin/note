@@ -79,8 +79,12 @@ def inside(task):
             C_app.add_test_path(folder, 0)
 
         class Item(uisln.Handle):
-            def reset(self, *_):
-                pass
+            def reset(self, index, *_):
+                for one in state.get("listed", ()):  # 列表里每一项切成一个状态
+                    try:
+                        find(self, one["path"]).status(one["names"][index % len(one["names"])])
+                    except AttributeError:
+                        pass  # 同一个界面里别的列表
 
         def find(root, path):
             for name in filter(None, path.split(".")):
@@ -96,6 +100,17 @@ def inside(task):
                     child.set_rate(500)  # 不设就是空的，看不出填充图对不对
                 elif name.startswith("pal"):
                     fill(child, count)
+
+        def solid(ctrl, data):
+            """入场动画从透明开始的面板直接显示出来，不然截到的是空白。"""
+            for name in data.get("ObjList") or []:
+                one = data.get(name + "Map")
+                if isinstance(one, dict) and one.get("Type") == "Panel":
+                    child = getattr(ctrl, f"pal{one.get('Name')}", None)
+                    if child is not None:
+                        if one.get("Alpha") == 0:
+                            child.set_alpha(255)
+                        solid(child, one)
 
         jobs, keep, original = iter(task["jobs"]), [], log.error
 
@@ -124,12 +139,17 @@ def inside(task):
                     child.ctrl.set_coord(one["x"], one["y"])
                     pieces.append(child)
                     keep.append(child)
+                state["listed"] = job.get("listed", ())
                 for piece in pieces:
                     fill(piece.ctrl, job["items"])
+                for piece, name in zip(pieces, [job["file"], *(one["file"] for one in job["mount"])]):
+                    solid(piece.ctrl, json.loads(C_app.get_wdf("ui", name) or "{}").get("mhxy_data", {}).get("MainMap", {}))
                 for path in job["hide"]:
                     find(root.ctrl, path).hide(1)
                 for path in job["show"]:
                     find(root.ctrl, path).hide(0)
+                for one in job.get("status", ()):
+                    (find(root.ctrl, one["path"]) if one["path"] else root).status(one["names"][0])
                 root.ctrl.msg_load_done += lambda *_: loaded.append(1)
                 root.ctrl.watch_load(True)
             except Exception:
@@ -231,14 +251,19 @@ def pages(main, where=""):
 
 def stacked(main, hide=(), show=()):
     """默认会同时显示、叠在一起的页签；组合里已经选好显示哪个的不算。"""
-    def closed(path):
+    return [g for g in pages(main) if not {*hide, *show} & set(g) and len(g) - len(closed(main, g)) > 1]
+
+
+def closed(main, paths):
+    """这些控件里默认隐藏的。"""
+    def shut(path):
         control = main
         for part in path.split("."):
             control = next(c for c in (control[n + "Map"] for n in control["ObjList"] if isinstance(control.get(n + "Map"), dict)) if part == f"pal{c['Name']}")
             if control.get("Hided"):
                 return True
         return False
-    return [g for g in pages(main) if not {*hide, *show} & set(g) and sum(not closed(p) for p in g) > 1]
+    return [p for p in paths if shut(p)]
 
 
 def each_page(folder, jobs, find=pages):
@@ -253,6 +278,59 @@ def each_page(folder, jobs, find=pages):
         for group in groups:
             result += [{**job, "name": f"{job['name']}@{one}", "show": [*job["show"], one], "hide": [*job["hide"], *(o for o in group if o != one)]} for one in group]
     return result
+
+
+def states(main):
+    """代码会切的状态：[{"name": 控件名（根是空）, "path": 代码里的路径, "listed": 在不在列表项里, "names": [状态名]}]；base 是默认样子，不算。"""
+    found = []
+
+    def visit(control, name, path, listed):
+        if names := [s for s in control.get("Status3") or {} if s != "base"]:
+            found.append({"name": name, "path": ".".join(path), "listed": listed, "names": names})
+        inside_list = str(control.get("Type", "")).startswith("ScrollPanel")
+        for child in control.get("ObjList") or []:
+            one = control.get(child + "Map")
+            if isinstance(one, dict):  # 列表项自己是新的根
+                visit(one, child, [] if inside_list else [*path, f"pal{one.get('Name')}"], listed or inside_list)
+    visit(main, "", [], False)
+    return found
+
+
+def each_state(folder, jobs):
+    """有状态的界面，每个状态一张；列表项里的状态排在同一张里。"""
+    result = []
+    for job in jobs:
+        path = Path(folder) / job["file"]
+        groups = states(json.loads(path.read_text(encoding="utf-8-sig"))["mhxy_data"]["MainMap"]) if path.is_file() else []
+        if listed := [g for g in groups if g["listed"]]:
+            result.append({**job, "name": f"{job['name']}#列表", "listed": listed, "items": max(len(g["names"]) for g in listed)})
+        result += [{**job, "name": f"{job['name']}#{g['name']}={n}", "status": [{"path": g["path"], "names": [n]}]} for g in groups if not g["listed"] for n in g["names"]]
+    return result
+
+
+def sheet(out, jobs):
+    """同一个界面的各个状态拼成一张，写上状态名：<out>/状态-<界面>.png。"""
+    from PIL import Image, ImageDraw, ImageFont
+    groups = {}
+    for job in jobs:
+        if (Path(out) / f"{job['name']}.png").is_file():
+            groups.setdefault(job["name"].split("#")[0], []).append(job["name"])
+    try:
+        font = ImageFont.truetype("msyh.ttc", 14)
+    except OSError:
+        font = None
+    for name, titles in groups.items():
+        images = [Image.open(Path(out) / f"{t}.png").convert("RGB") for t in titles]
+        boxes = [b for i in images if (b := i.point(lambda v: 255 if v > 12 else 0).getbbox())]
+        width, height = max(b[2] for b in boxes) + 8, max(b[3] for b in boxes) + 8
+        across = max(1, min(len(images), 1600 // width))
+        whole = Image.new("RGB", (across * width, -(-len(images) // across) * (height + 20)), (40, 40, 40))
+        for k, (title, image) in enumerate(zip(titles, images)):
+            x, y = k % across * width, k // across * (height + 20)
+            whole.paste(image.crop((0, 0, width, height)), (x, y + 20))
+            ImageDraw.Draw(whole).text((x + 4, y + 1), title.split("#")[1], fill=(255, 230, 90), font=font)
+        whole.save(Path(out) / f"状态-{name}.png")
+    return [f"状态-{n}.png" for n in groups]
 
 
 def before(folder, against, temporary):
@@ -375,6 +453,7 @@ def main(argv=None):
     parser.add_argument("--layout")
     parser.add_argument("--test", nargs="*", default=[], help="另外要读的 _test 目录，排在工程自己的后面")
     parser.add_argument("--against", help="改之前的工程目录，或 BASE（SVN 里的版本）：每个页签前后各截一张，标出差别")
+    parser.add_argument("--states", action="store_true", help="代码会切的状态各截一张，按界面拼成 状态-<界面>.png")
     parser.add_argument("--seconds", type=int, default=300)
     args = parser.parse_args(argv)
     try:
@@ -386,8 +465,14 @@ def main(argv=None):
         if not jobs:
             raise ValueError("工程里没有界面")
         tests = args.test + ([str(PACK)] if PACK.is_dir() else [])
+        if args.states:
+            jobs = each_state(args.dir, jobs)
+            if not jobs:
+                raise ValueError("这些界面没有代码会切的状态")
         if not args.against:
             report = shots(args.dir, args.out, jobs, tests, args.seconds, outside)
+            if args.states:
+                report["sheets"] = sheet(args.out, jobs)
         else:
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
                 old = before(args.dir, args.against, temporary)
