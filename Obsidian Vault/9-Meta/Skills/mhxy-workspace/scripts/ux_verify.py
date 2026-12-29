@@ -118,6 +118,11 @@ def run(args):
     checked = {**checked, "problems": checked["problems"] + missing_controls, "notes": checked["notes"] + note}
     tests = [str(root.parent / "_test")]
     jobs, outside = ux_preview.plan(config["dir"], read("组合"), (), tests)
+    split = ux_preview.each_page(config["dir"], jobs, ux_preview.stacked)  # 叠在一起的页签各截一张
+    for name in {j["name"] for j in jobs} - {j["name"] for j in split}:
+        for kind in ("预览", "基准"):
+            (folder / f"图-{page}" / kind / f"{name}.png").unlink(missing_ok=True)
+    jobs = split
     packs = [str(ux_preview.PACK)] if ux_preview.PACK.is_dir() else []
     preview = ux_preview.shots(config["dir"], folder / f"图-{page}" / "预览", jobs, tests + packs, args.seconds, outside)
     result = summary(checked, preview, ux_style.run(args), config.get("known") or {},

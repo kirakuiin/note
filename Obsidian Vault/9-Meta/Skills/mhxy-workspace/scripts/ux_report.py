@@ -166,11 +166,12 @@ def changes(folder, page, rated, accept=False):
         if accept or not kept.is_file():
             shutil.copyfile(shot, kept)
             continue
-        one = next((o for o in source if Path(o["shot"]).name == shot.name), {"controls": []})
+        one = next((o for o in source if Path(o["shot"]).name == shot.name), {"controls": [], "title": shot.stem})
+        title = ux_style.shot_name(one["title"])
         with Image.open(kept) as a, Image.open(shot) as b:
             found = touched(a, b, [{**c, "rect": [c["rect"][0] + ux_preview.LEFT, c["rect"][1] + ux_preview.TOP, *c["rect"][2:]]} for c in one["controls"]])
-        scores = {r["path"]: r["score"] for r in rated.get(shot.stem, [])}
-        rows += [{"ui": shot.stem, "control": r["path"], "moved": r["moved"], "score": scores.get(r["path"])} for r in found]
+        scores = {r["path"]: r["score"] for r in rated.get(title, [])}
+        rows += [{"ui": title, "control": r["path"], "moved": r["moved"], "score": scores.get(r["path"])} for r in found]
     return rows
 
 

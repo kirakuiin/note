@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept as accept  # noqa: E402
+import ux_driven  # noqa: E402
 import ux_effect  # noqa: E402
 import tcp_view  # noqa: E402
 import ux_preview  # noqa: E402
@@ -40,6 +41,9 @@ SAME_PIXELS = 8  # 同一张图的平均色差在 3 以内，不同的图在 25 
 RESOURCE_ROOT = os.environ.get("MHXY_RES_ROOT", r"O:\pc_all\xyq_all_res")  # _test 里没有的资源从这里找
 COMMON = ("newuniversal2020", "newuniversal2021_yellow")  # 通用控件目录，用来提示稿子要的是哪个资源
 DECISIONS = ("不是问题", "待确认")
+PROGRAM = "程序内容"  # 脚本自己下的结论：代码会填、会改，静态的值不用和稿子一样
+FINE = ("不是问题", PROGRAM)
+FEW = 3  # 稿子窗口里取到的内容少于它，说明那里贴的是图，没数据可比
 KINDS = ("资源不同", "文字颜色不同", "字号不同", "文字不同", "位置或尺寸不同", "稿子有、prefab 没对上", "示意内容没有控件", "稿子没有、界面多出来", "各界面画得不一致", "临时资源", "要看图")
 RESOURCE = re.compile(r"[A-Za-z]+\d*_\S")  # yellow_btn_黄按钮、img_框；“内底板”这种中文组件名认不出资源
 
@@ -648,7 +652,8 @@ def differences(prefab, root, draft, controls, window_size=None, pictures=None, 
         where = re.sub(r"\d+$", "*", control["path"]) if control else ""  # Bg1、Bg2……成排的同款控件算一处
         name = "" if not item else item["text"] if item["kind"] == "text" else plain_name(item)
         ident = number(prefab, kind, where, name if item and item["kind"] == "image" or not control else "", same or wanted)
-        entry = found.setdefault(ident, {"id": ident, "kind": kind, "where": where, "rects": [], "draft": wanted, "actual": actual, "name": name})
+        entry = found.setdefault(ident, {"id": ident, "kind": kind, "where": where, "rects": [], "draft": wanted, "actual": actual, "name": name,
+                                         "control": control and {k: control[k] for k in ("path", "type", "pitches")}, "exact": exact})
         if item and item["rect"] not in entry["rects"]:
             entry["rects"].append(item["rect"])
     skin = bool(root.get("Filename")) and root.get("Type") == "Dialog"
@@ -740,7 +745,7 @@ def extras(prefab, controls, used):
         kind, where = "稿子没有、界面多出来", re.sub(r"\d+$", "*", c["path"])
         ident = number(prefab, kind, where, shown_name(c))
         found.setdefault(ident, {"id": ident, "kind": kind, "where": where, "rects": [], "draft": "没有", "actual": shown_name(c),
-                                 "name": ""})["rects"].append(c["rect"])
+                                 "name": "", "exact": False, "control": {k: c[k] for k in ("path", "type", "pitches")}})["rects"].append(c["rect"])
     return list(found.values())
 
 
@@ -817,7 +822,7 @@ def beside_effect(reports, effects, folder):
 def render(name, page, reports, decisions, warnings, beside=()):
     rows = [f for r in reports for f in r["found"]]
     left = [f for f in rows if f["id"] not in decisions]
-    listed = lambda r: [f for f in r["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]
+    listed = lambda r: [f for f in r["found"] if decisions.get(f["id"], {}).get("result") not in FINE]
     out = [f"# {name}：{page} 样式检查", "", f"由 `ux_style.py` 生成，重跑会覆盖；结论写进 `样式-{page}.json` 的 `decisions`。", "",
            f"比了 {len(reports)} 个 prefab，差异 {len(rows)} 处，其中 {len(left)} 处还没处理。" +
            "、".join(f"{k} {n}" for k, n in Counter(f["kind"] for f in left).items())]
@@ -849,6 +854,9 @@ def render(name, page, reports, decisions, warnings, beside=()):
                     done = f"{decision['result']}：{ux.flat(decision['note'])}" if decision else ""
                     cells = [f["id"], (f["name"] or "") + (f"（{len(f['rects'])} 处）" if len(f["rects"]) > 1 else ""), f["draft"], f["actual"], f["where"], done]
                     out.append("| " + " | ".join(ux.flat(c) if c else "-" for c in cells) + " |")
+    if filled := [(r, f) for r in reports for f in r["found"] if decisions.get(f["id"], {}).get("result") == PROGRAM]:
+        out += ["", f"## 程序内容（{len(filled)}）", "", "代码会填、会改，不用和稿子一样；觉得归错了，在 `decisions` 里写“待确认”就会重新列出来。", ""]
+        out += [f"- {shot_name(r['prefab'])} {ux.flat(f['name'] or f['where'].split('/')[-1])}：{f['kind']}，{decisions[f['id']]['note']}" for r, f in filled]
     return "\n".join(out) + "\n"
 
 
@@ -867,7 +875,46 @@ def settled_by_rules(config, reports):
     return decisions, unused
 
 
+def best_page(groups, load, board, components, pair):
+    """叠在一起的页签，稿子一次只画一页：每页单独试，返回最像的 (控件, 截图名后缀, 其余页的后缀)。"""
+    best, others = None, set()
+    for group in groups:
+        for one in group:
+            top, controls = load([p for p in group if p != one], [one])
+            draft = (inside(board, pair["at"], components) if pair.get("at") else find_window(board, top, controls, components, pair.get("frame")))[1] or []
+            score = sum(1 + exact for _, c, _, exact in match(draft, controls) if c)
+            others.add(f"@{one}")
+            if best is None or score > best[0]:
+                best = score, controls, f"@{one}"
+    return best[1], best[2], others - {best[2]}
+
+
+def program(found, root, prefab):
+    """这条差异是不是程序内容；是就返回依据，没有依据返回空，留给人看。"""
+    if found["kind"] == "示意内容没有控件":
+        return "头像、模型、道具这类示意图，由代码创建"
+    control = found.get("control")
+    if not control:
+        return ""
+    changed = ux_driven.touched(str(root), control["path"], control["type"], prefab, bool(control["pitches"]))
+    name = control["path"].split("/")[-1]
+    if found["kind"] == "文字不同" and "文字" in changed:
+        return f"代码会设 {name} 的文字"
+    if found["kind"] == "文字不同" and re.fullmatch(r"[\d\s/%.+-]+", found["name"] or "") and not re.search(r"\d", found["actual"]):
+        return "稿子写的是示意数值"
+    if found["kind"] == "文字颜色不同" and "颜色" in changed:
+        return f"代码设 {name} 的文字时带了颜色"
+    if found["kind"] == "资源不同" and "图片" in changed:
+        return f"代码会换 {name} 的图"
+    if found["kind"] == "位置或尺寸不同" and ("位置" in changed or "文字" in changed and not found["exact"]):
+        return f"代码会改 {name}，稿子那处是示意内容"
+    if found["kind"] == "稿子没有、界面多出来" and changed & {"图片", "显隐"}:
+        return f"代码控制 {name} 显示什么、显不显示"
+    return ""
+
+
 def compare_pairs(config, page, folder, cache, root, boards, nodes, components, pictures, reports, warnings, layout=None):
+    pages_seen, pages_left = {}, {}
     seen, used, windows = {}, {}, []  # used 只记稿子内容对得上的 prefab；对上不到一半说明稿子里那块是截图，查不了多余控件
     for pair in config.get("pairs") or []:
         if pair.get("board") not in nodes:
@@ -883,6 +930,16 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
             title = path.name
         if pair.get("as"):
             title = pair["as"]  # 同一个窗口在几个画板里各比一次时用来区分
+        if pages := ux_preview.stacked(top, *((jobs[0]["hide"], jobs[0]["show"]) if pair.get("ui") else ())):
+            def again(hide, show, pair=pair):
+                if pair.get("ui"):
+                    return assembled({**jobs[0], "hide": [*jobs[0]["hide"], *hide], "show": [*jobs[0]["show"], *show]}, lambda f: Path(outside.get(f) or Path(config["dir"]) / f), [], pair.get("status", ()))
+                return prefab_items(path, [], pair.get("status", ()), hide, show)
+            controls, shown, unseen = best_page(pages, again, board, components, pair)
+            pages_seen.setdefault(title, set()).add(shown)
+            pages_left.setdefault(title, set()).update(unseen)
+        else:
+            shown = ""
         seen.setdefault(title, controls)
         if pair.get("at"):
             (window, draft), score = inside(board, pair["at"], components), 1
@@ -894,16 +951,19 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
             continue
         window, draft = settle(window, draft, controls, (top.get("Width") or 0, top.get("Height") or 0))
         pictures.download(draft)
-        if draft and "按" not in window["name"] and 2 * sum(1 for m in match(draft, controls) if m[1]) >= len(draft):
+        if len(draft) >= FEW and "按" not in window["name"] and 2 * sum(1 for m in match(draft, controls) if m[1]) >= len(draft):
             used.setdefault(title, set()).update(covered(draft + [{"kind": "image", "rect": r, "names": []} for r in shapes(window)], controls))
         found, skinned, dynamic = differences(title, top, draft, controls, rect(window)[2:], pictures, board)
         picture = f"图-{page}/样式-{Path(title).stem}.png"
-        reports.append({"prefab": title, "board_id": pair["board"], "real": f"图-{page}/预览/{shot_name(pair.get('ui') or title)}.png", "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
+        reports.append({"prefab": title, "board_id": pair["board"], "real": f"图-{page}/预览/{shot_name(pair.get('ui') or title)}{shown}.png", "board": ux.names(boards[pair["board"]]), "frame": window["id"], "frame_name": window["name"],
                         "items": len(draft), "matched": sum(1 for m in match(draft, controls) if m[1]), "skin": top.get("Filename"),
                         "skinned": skinned, "dynamic": dynamic, "found": found, "picture": picture})
         reports[-1]["place"] = rect(window, ux.position(board))
         reports[-1]["controls"] = [{"path": c["path"], "type": c["type"], "rect": c["rect"]} for c in controls if not c["hidden"]]
-        windows.append((pair["board"], board, window, folder / f"图-{page}" / "预览" / f"{pair.get('ui') or title}.png"))
+        windows.append((pair["board"], board, window, folder / f"图-{page}" / "预览" / f"{shot_name(pair.get('ui') or title)}{shown}.png"))
+    for name, left in pages_left.items():
+        if left := left - pages_seen[name]:
+            warnings.append(f"{shot_name(name)} 这些页签没和稿子比过：{'、'.join(sorted(p.lstrip('@') for p in left))}")
     first = {r["prefab"]: r for r in reversed(reports)}
     for name, report in first.items():
         report["found"] += extras(name, seen[name], used[name]) if name in used else []
@@ -915,8 +975,12 @@ def compare_pairs(config, page, folder, cache, root, boards, nodes, components, 
         reports[0]["found"] += inconsistent(seen)
     decisions, unused = settled_by_rules(config, reports)
     warnings += unused
+    for report in reports:
+        for f in report["found"]:
+            if why := program(f, root, report["prefab"]):
+                decisions.setdefault(f["id"], {"result": PROGRAM, "note": why})
     for report, (board_id, board, window, real) in zip(reports, windows):
-        left = [f for f in report["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]
+        left = [f for f in report["found"] if decisions.get(f["id"], {}).get("result") not in FINE]
         if not (left or real.is_file()) or not mark(cache, board_id, board, window, left, folder / report["picture"], real):
             report["picture"] = None
     return decisions
@@ -990,7 +1054,7 @@ def run(args):
         {"title": r["prefab"], "board": r["board"], "board_id": r["board_id"], "draft": str(accept.picture_path(cache, r["board_id"])),
          "board_width": (nodes[r["board_id"]].get("absoluteBoundingBox") or {}).get("width"), "place": r["place"], "shot": r["real"], "controls": r["controls"],
          "open": [{"kind": f["kind"], "name": f["name"] or f["where"], "draft": f["draft"], "actual": f["actual"], "note": decisions.get(f["id"], {}).get("note", "")}
-                  for f in r["found"] if decisions.get(f["id"], {}).get("result") != "不是问题"]} for r in reports], ensure_ascii=False).encode("utf-8"))
+                  for f in r["found"] if decisions.get(f["id"], {}).get("result") not in FINE]} for r in reports], ensure_ascii=False).encode("utf-8"))
     report = folder / f"样式-{page}.md"
     workspace.atomic_write(report, render(data.get("name", key), page, reports, decisions, warnings,
                                              beside_effect(reports, ux_effect.references(folder, page), folder)).encode("utf-8"))

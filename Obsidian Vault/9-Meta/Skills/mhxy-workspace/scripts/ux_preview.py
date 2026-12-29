@@ -229,12 +229,25 @@ def pages(main, where=""):
     return found
 
 
-def each_page(folder, jobs):
-    """有页签的界面，每个页签一张。"""
+def stacked(main, hide=(), show=()):
+    """默认会同时显示、叠在一起的页签；组合里已经选好显示哪个的不算。"""
+    def closed(path):
+        control = main
+        for part in path.split("."):
+            control = next(c for c in (control[n + "Map"] for n in control["ObjList"] if isinstance(control.get(n + "Map"), dict)) if part == f"pal{c['Name']}")
+            if control.get("Hided"):
+                return True
+        return False
+    return [g for g in pages(main) if not {*hide, *show} & set(g) and sum(not closed(p) for p in g) > 1]
+
+
+def each_page(folder, jobs, find=pages):
+    """有页签的界面，每个页签一张。find 用 stacked 时只拆叠在一起的。"""
     result = []
     for job in jobs:
         data = json.loads((Path(folder) / job["file"]).read_text(encoding="utf-8-sig")) if (Path(folder) / job["file"]).is_file() else {}
-        groups = pages(data.get("mhxy_data", {}).get("MainMap", {}))
+        main = data.get("mhxy_data", {}).get("MainMap", {})
+        groups = find(main, job["hide"], job["show"]) if find is stacked else find(main)
         if not groups:
             result.append(job)
         for group in groups:

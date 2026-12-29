@@ -26,6 +26,8 @@ from urllib.parse import unquote
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ux_accept as accept  # noqa: E402
+import ux_driven  # noqa: E402
+import ux_preview  # noqa: E402
 import ux_split as ux  # noqa: E402
 import ux_style as style  # noqa: E402
 import workspace  # noqa: E402
@@ -337,8 +339,12 @@ def misfits(main, page, folder, root, table):
     return wrong, lost
 
 
-def crowded(main):
-    """显示着的文字互相压住三成以上，或超出窗口。字宽按字号估：汉字一格，其他半格。"""
+def crowded(main, filled=lambda name: False):
+    """显示着的文字互相压住三成以上，或超出窗口。字宽按字号估：汉字一格，其他半格。
+
+    叠在同一处的页签不会同时显示，两页之间不比；filled 说明是代码填的，两段都是示例文字时也不报。
+    """
+    groups = [[re.sub(r"(^|\.)pal", r"\1Panel", p).replace(".", "/") + "/" for p in g] for g in ux_preview.pages(main)]
     texts, wrong = [], []
 
     def visit(parent, where, x, y):
@@ -359,6 +365,9 @@ def crowded(main):
     for i, (one, text, x, y, w, h) in enumerate(texts):
         for two, other, a, b, u, v in texts[i + 1:]:
             both = max(0, min(x + w, a + u) - max(x, a)) * max(0, min(y + h, b + v) - max(y, b))
+            apart = any(p != q and one.startswith(p) and two.startswith(q) for g in groups for p in g for q in g)
+            if apart or filled(one.split("/")[-1]) and filled(two.split("/")[-1]):
+                continue
             if text != other and both > 0.3 * min(w * h, u * v):  # 同一句叠两层是描边、阴影效果
                 wrong.append(f"文字压在一起：{one}“{text[:12]}”和 {two}“{other[:12]}”；不会同时显示的把其中一个设为隐藏")
         if main.get("Type") == "Dialog" and (x < -3 or y < -3 or x + w > main["Width"] + 3 or y + h > main["Height"] + 3):
@@ -398,7 +407,7 @@ def check(folder, only=(), pc=None, root=None):
                 wrong.append(f"{where} 是多行文字却勾了滚动（RollEnable），游戏里只显示第一行；关掉滚动")
             if data["mhxy_data"].get("ResourceMode") == "HT" and "宋体" in str(control.get("Font")):
                 wrong.append(f"{where} 用的是{control['Font']}，互通端界面用华康圆体")
-        wrong += crowded(data["mhxy_data"]["MainMap"])
+        wrong += crowded(data["mhxy_data"]["MainMap"], lambda n: "文字" in ux_driven.touched(root and str(root), n, "RichLabel", path.name, True))
         if root:
             page = "HT" if data["mhxy_data"].get("ResourceMode") == "HT" else "PC"
             if page not in tables:
