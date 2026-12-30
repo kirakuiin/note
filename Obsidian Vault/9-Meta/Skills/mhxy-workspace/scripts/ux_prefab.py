@@ -218,16 +218,57 @@ def linshi_left(files, root):
 
 # ---------- check ----------
 
-def loaders(root):
-    """{界面文件名: 加载它的界面代码}。互通端和 PC 共用代码，代码里写的多是 PC 的名字。"""
-    found = {}
-    for path in sorted(p for d in ("westworld", "gameplay") for p in (Path(root) / d).rglob("*.py")):
-        text = path.read_bytes()
-        if b".mhprefab" in text:
-            text = text.decode("utf-8", "replace")
-            for name in set(re.findall(r"[\w.-]+\.mhprefab", text)):
+LOADERS = "ui-loaders.json"  # 代码提到哪些界面的缓存，删掉会重建
+
+def python_files(folder):
+    """[(路径, 修改时间, 大小)]。目录列表里就有时间和大小，不用逐个打开文件。"""
+    found, todo = [], [folder]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as entries:
+                for one in entries:
+                    if one.is_dir():
+                        todo.append(one.path)
+                    elif one.name.endswith(".py"):
+                        stat = one.stat()
+                        found.append((one.path, stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            pass
+    return sorted(found)
+
+
+def loaders(root, wanted):
+    """{界面文件名: 加载它的界面代码}，只取 wanted 里的界面。互通端和 PC 共用代码，代码里写的多是 PC 的名字。
+
+    每个代码文件提到哪些界面记在 LOADERS，时间和大小没变的不再读：全读一遍有一万多个文件，要一分多钟。
+    """
+    root, cache = Path(root), Path(root) / workspace.DIRECTORY / LOADERS
+    wanted = {n for name in wanted for n in (name, plain(name))}
+    try:
+        known = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    now, found = {}, {}
+    for path, modified, size in (one for d in ("westworld", "gameplay") for one in python_files(root / d)):
+        old, text = known.get(path), None
+        if old and old[:2] == [modified, size]:
+            names = old[2]
+        else:
+            text = Path(path).read_bytes()
+            names = sorted(set(re.findall(r"[\w.-]+\.mhprefab", text.decode("utf-8", "replace")))) if b".mhprefab" in text else []
+        now[path] = [modified, size, names]
+        if hits := wanted.intersection(names):
+            text = (text or Path(path).read_bytes()).decode("utf-8", "replace")
+            for name in hits:
                 found.setdefault(name, []).append(text)
+    if now != known and cache.parent.is_dir():
+        workspace.atomic_write(cache, json.dumps(now, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return found
+
+
+def plain(name):
+    """互通端界面对应的 PC 名字。"""
+    return re.sub(r"^M(?=\d)", "", name)
 
 
 def users(datas, texts, mounts=()):
@@ -239,7 +280,7 @@ def users(datas, texts, mounts=()):
         inside.setdefault(parent, set()).add(child)
     found = {name: [] for name in datas}
     for name in datas:
-        own = [t for n in dict.fromkeys((name, re.sub(r"^M(?=\d)", "", name))) for t in texts.get(n, [])]
+        own = [t for n in dict.fromkeys((name, plain(name))) for t in texts.get(n, [])]
         todo, seen = [name], set()
         while todo and own:
             one = todo.pop()
@@ -447,10 +488,10 @@ def crowded(main, filled=lambda name: False):
 
 def check(folder, only=(), pc=None, root=None):
     folder, problems, lost, extra = Path(folder), [], [], []
-    tables, codes = {}, loaders(root) if root else {}
     files = sorted(p for p in folder.glob("*.mhprefab") if not only or p.name in only or p.stem in only)
     if not files:
         raise ux.UxError(f"{folder} 里没有要查的 prefab")
+    tables, codes = {}, loaders(root, [p.name for p in files]) if root else {}
     for path in files:
         data, _ = load(path)
         nodes, wrong = tree(data)

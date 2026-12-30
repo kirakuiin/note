@@ -277,7 +277,7 @@ class Pictures:
         container = "wzife_ht" if page == "HT" else "wzife"
         bases = [root.parent / "_test", Path(RESOURCE_ROOT)]
         self.folders = [b / c for b in bases for c in dict.fromkeys((container, "wzife"))]
-        self.frames, self.boards, self.core, self.image, self.failed, self.gone, self.unsure = {}, {}, None, None, False, set(), ""
+        self.frames, self.boards, self.core, self.image, self.failed, self.unsure = {}, {}, None, None, False, ""
         try:
             from PIL import Image
             self.image = Image
@@ -300,7 +300,11 @@ class Pictures:
             return
         folder = self.cache / "fills"
         refs = {ref for i in items if i["kind"] == "image" for ref in self.refs(i["node"])[1]}
-        missing = sorted(ref for ref in refs - self.gone if not (folder / f"{ref}.png").is_file())
+        absent = [ref for ref in refs if not (folder / f"{ref}.png").is_file()]
+        gone = self.gone()
+        missing = sorted(set(absent) - gone)
+        if known := set(absent) & gone:
+            self.lack(f"稿子里找不到 {len(known)} 张图，可能稿子更新过")
         if not missing:
             return
         folder.mkdir(parents=True, exist_ok=True)
@@ -310,11 +314,24 @@ class Pictures:
             for ref, data in found.items():
                 workspace.atomic_write(folder / f"{ref}.png", data)
             if left := set(missing) - found.keys():
-                self.gone |= left
+                workspace.atomic_write(self.cache / "fills-gone.json", json.dumps({"draft": self.draft(), "refs": sorted(gone | left)}).encode("utf-8"))
                 self.lack(f"稿子里找不到 {len(left)} 张图，可能稿子更新过")
         except (ux_figma.FigmaError, OSError) as error:
             self.failed = True  # 再开一次浏览器结果也一样，这次不再试
             self.lack(str(error))
+
+    def draft(self):
+        """本地稿子是哪次取的；重新取过就再找一遍找不到的图。"""
+        path = self.cache / "file.json"
+        return path.stat().st_mtime_ns if path.is_file() else 0
+
+    def gone(self):
+        """这份稿子里已经确认找不到的图，不为它们再开浏览器。"""
+        try:
+            data = json.loads((self.cache / "fills-gone.json").read_text(encoding="utf-8"))
+            return set(data["refs"]) if data["draft"] == self.draft() else set()
+        except (OSError, ValueError, KeyError):
+            return set()
 
     def lack(self, reason):
         self.unsure = f"稿子原图没取全（{reason}）"
@@ -856,6 +873,9 @@ def render(name, page, reports, decisions, warnings, beside=()):
     return "\n".join(out) + "\n"
 
 
+WIDE = "规则太宽"
+
+
 def settled_by_rules(config, reports):
     """rules 里写的条件都符合就套用同一个结论：同一种原因的差异只写一次。单条写的 decisions 优先。
 
@@ -871,7 +891,7 @@ def settled_by_rules(config, reports):
         if not hits:
             unused.append(f"没用到的规则，可以删：{shown}")
         elif not wanted.keys() & {"name", "draft", "actual", "where"}:
-            unused.append(f"规则太宽，没有生效，要写明是哪个控件或内容（name、where、draft、actual）：{shown}，会放过 {len(hits)} 处")
+            unused.append(f"{WIDE}，没有生效，要写明是哪个控件或内容（name、where、draft、actual）：{shown}，会放过 {len(hits)} 处")
             continue
         else:
             used.append((len(hits), places, shown))

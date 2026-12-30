@@ -302,7 +302,7 @@ def update(folder, root, since=None):
     for name, data in before.items():  # 引用关系按拉取前后的都算
         if name not in datas:
             datas[name] = json.loads(data.decode("utf-8-sig"))
-    codes = ux_prefab.users(datas, ux_prefab.loaders(root))
+    codes = ux_prefab.users(datas, ux_prefab.loaders(root, datas))
     for name, data in before.items():
         path = folder / name
         if not path.is_file():

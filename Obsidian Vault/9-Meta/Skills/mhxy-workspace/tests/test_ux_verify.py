@@ -188,3 +188,9 @@ def test_rule_without_control_does_not_apply():
     assert decisions == {} and "太宽" in told[0] and "7 处" in told[0]
     decisions, told = s.settled_by_rules({"rules": [{**rule, "name": "图"}]}, [{"prefab": "Shop", "found": found}])
     assert len(decisions) == 7 and "7 处、1 个界面" in told[0]
+
+
+def test_wide_rule_is_told_with_the_open_differences():
+    styled = {"open": 7, "report": "r", "warnings": [f"{s.WIDE}，没有生效：X", "别的"]}
+    result = v.summary({"problems": [], "files": 1, "notes": []}, {}, styled, {})
+    assert len(result["problems"]) == 1 and "7 条" in result["problems"][0] and s.WIDE in result["problems"][0] and result["notes"] == ["别的"]

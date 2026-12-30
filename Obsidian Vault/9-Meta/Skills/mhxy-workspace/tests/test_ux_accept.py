@@ -90,13 +90,27 @@ def test_images_requests_once_and_again_after_refresh(draft, monkeypatch, capsys
 
         def boards(self, ids, scale):
             calls.append(ids)
-            return {i: b"image" for i in ids}
+            return [(i, b"image") for i in ids]
     monkeypatch.setattr(a.ux_figma, "Figma", Figma)
     assert run("images") == 0 and output(capsys)["requested_figma"] and calls == [[board["id"]]]
     assert run("images") == 0 and not output(capsys)["requested_figma"] and len(calls) == 1
-    os.utime(a.picture_path(cache, board["id"]), (1, 1))  # 稿子比图新：重新导出
+    os.utime(a.picture_path(cache, board["id"]), (1, 1))
+    assert run("images") == 0 and not output(capsys)["requested_figma"] and len(calls) == 1  # 内容没变，稿子重新取过也不重导
+    path = cache / "file.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["document"]["children"][0]["children"][1]["children"][0]["name"] += "改"
+    path.write_text(json.dumps(data), encoding="utf-8")
     assert run("build") == 1 and "images" in output(capsys)["error"]
     assert run("images") == 0 and len(calls) == 2
+
+
+def test_digest_ignores_where_the_board_sits():
+    def data(y, width=5):
+        inner = {"id": "2", "absoluteBoundingBox": {"x": 1, "y": y + 3.001, "width": width, "height": 1}, "absoluteRenderBounds": None}
+        board = {"id": "1", "absoluteBoundingBox": {"x": 0, "y": y, "width": 9, "height": 9}, "children": [inner]}
+        return {"document": {"children": [{"children": [{"children": [board]}]}]}}
+    assert a.digest(data(0), "1") == a.digest(data(700.5), "1") != a.digest(data(0, 6), "1")
+    assert a.digest(data(0), "没有") is None
 
 
 def test_images_failure_is_reported(draft, monkeypatch, capsys):

@@ -253,19 +253,20 @@ def prepare(client, issue_id):
             "output_type": info.get("output_type", ""), "version": info.get("version", ""), "existing": existing}
 
 
-def linshi_gate(root, folders):
+def linshi_gate(root, folders, issue=None):
     """界面里还有没有临时图：(问题, 说明)。"""
     import ux_linshi
+    import ux_ready
     try:
-        return ux_linshi.gate(root, folders)
+        return ux_linshi.gate(root, folders, ux_ready.elsewhere(root, issue))
     except ux_linshi.ux.UxError as error:
         raise TestReportError(str(error)) from None
 
 
-def ui_gate(root, folders):
+def ui_gate(root, folders, issue=None):
     """界面的提测前检查：(问题, 说明)。"""
     import ux_ready
-    return ux_ready.gate(root, folders)
+    return ux_ready.gate(root, folders, issue)
 
 
 def main(argv=None):
@@ -299,8 +300,8 @@ def main(argv=None):
             attention = read_text(args.attention_file).strip() if args.attention_file else ""
             if not args.root or not args.root.is_dir():
                 raise TestReportError("save 需要 --root（项目目录），用来检查界面")
-            pending, linshi_notes = linshi_gate(args.root, args.ui)
-            unready, ui_notes = ui_gate(args.root, args.ui)
+            pending, linshi_notes = linshi_gate(args.root, args.ui, args.redmine_id)
+            unready, ui_notes = ui_gate(args.root, args.ui, args.redmine_id)
         client = connect(args.config)
         if args.action == "prepare":
             result = prepare(client, args.issue_id)

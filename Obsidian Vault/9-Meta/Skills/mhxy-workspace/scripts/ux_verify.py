@@ -90,8 +90,9 @@ def summary(checked, preview, styled, known, missed=()):
                 problems.append(f"{name} 缺图：{image}")
     if missed:
         problems.append(f"{len(missed)} 个子页面或画板没和稿子比过：{'、'.join(missed)}；稿子画了的写进 pairs，看图比过的、稿子没画的，把结论写进 looked")
+    wide = [w for w in styled["warnings"] if w.startswith(ux_style.WIDE)] if styled["open"] else []
     if styled["open"]:
-        problems.append(f"和稿子有 {styled['open']} 条差异没处理，见 {styled['report']}")
+        problems.append(f"和稿子有 {styled['open']} 条差异没处理，见 {styled['report']}" + "".join(f"；{w}" for w in wide))
     if asked := styled.get("waiting"):
         problems.append(f"{len(asked)} 条差异还是“待确认”，要有人定：{'；'.join(asked)}")
     if unsure := styled.get("unsure"):
@@ -101,7 +102,7 @@ def summary(checked, preview, styled, known, missed=()):
             problems.append(f"{unsure}，这些图只比了名字，不算比过；处理后重跑，确实取不到的在 known 写 {ORIGINAL} 的原因")
     return {"ok": not problems, "files": checked["files"], "shots": len(preview.get("shots", {})), "problems": problems, "known": waiting,
             "waiting": styled.get("waiting", []), "uncompared": list(missed),
-            "notes": checked["notes"] + styled["warnings"], "report": styled["report"]}
+            "notes": checked["notes"] + [w for w in styled["warnings"] if w not in wide], "report": styled["report"]}
 
 
 def code_check(config, root, page):

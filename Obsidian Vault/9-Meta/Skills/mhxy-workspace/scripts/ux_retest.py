@@ -108,13 +108,13 @@ def at_revision(folder, revision):
     return found
 
 
-def check(folder, page, root, since=None, done=()):
-    """folder 是工作区 figma/<稿子>/。还没验收、没登记界面的返回空结果。"""
+def check(folder, page, root, since=None, done=(), save=True):
+    """folder 是工作区 figma/<稿子>/。还没验收、没登记界面的返回空结果。save=False 只查不记。"""
     def read(name):
         path = folder / f"{name}-{page}.json"
         return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
     items, config = read("验收").get("items") or [], read("样式")
-    result = {"retest": {}, "why": {}, "notes": []}
+    result = {"retest": {}, "why": {}, "notes": [], "first": False}
     if not config.get("dir") or not any(i.get("result") in PASSED for i in items):
         if since or done:
             raise ux.UxError(f"样式-{page}.json 没写 dir，或还没有通过的条目")
@@ -132,14 +132,15 @@ def check(folder, page, root, since=None, done=()):
         record = {}
         changed(items, boards, record, at_revision(project, since), {})
     elif not record:
+        result["first"] = True
         result["notes"].append("第一次记录：以现在的界面当验收时的界面。验收之后界面改过的，用 ux_retest.py --from <验收时的版本> 重新记")
     mounts = [(files[p].name, files[c].name) for job in read("组合").values() if (p := called(job.get("ui", ""))) in files
               for m in job.get("mount", []) if (c := called(m["ui"])) in files]
-    codes = ux_prefab.users({files[n].name: d for n, d in loaded.items()}, ux_prefab.loaders(root), mounts)
+    codes = ux_prefab.users({files[n].name: d for n, d in loaded.items()}, ux_prefab.loaders(root, [f.name for f in files.values()]), mounts)
     codes = {n: codes.get(f.name, []) for n, f in files.items()}
     before = json.dumps(record, sort_keys=True)
     again, notes, late = changed(items, boards, record, now, codes, done)
-    if since or json.dumps(record, sort_keys=True) != before:
+    if save and (since or json.dumps(record, sort_keys=True) != before):
         workspace.atomic_write(folder / f"验收界面-{page}.json", json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     titles = {i["id"]: i["title"] for i in items}
     for number, why in again.items():

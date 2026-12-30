@@ -23,7 +23,8 @@ def figma(tmp_path, monkeypatch):
             have = {"a", "b"} if loaded else {"a"}
             return {"images": {r: base64.b64encode(r.encode()).decode() for r in body["image_refs"] if r in have}}
         if path == "/export":
-            return {"images": {}}
+            assert loaded  # 没加载全部页就导，图会缺一块
+            return {"images": {"1:1": base64.b64encode(b"png").decode()}}
         assert loaded  # 没加载的页读出来是空的
         return {"document": {"children": []}, "components": {"1": {}}, "component_sets": {"2": {}}, "file_name": "稿子", "node_digest": "d"}
     monkeypatch.setattr(item, "post", post)
@@ -43,13 +44,28 @@ def test_document_has_official_shape(figma):
 
 
 def test_missing_board_is_an_error(figma):
+    assert list(figma[0].boards(["1:1"], 2)) == [("1:1", b"png")]
     with pytest.raises(f.FigmaError, match="1:2"):
-        figma[0].boards(["1:2"], 2)
+        list(figma[0].boards(["1:2"], 2))
 
 
 def test_missing_program_does_not_open_browser(tmp_path, monkeypatch):
     monkeypatch.setattr(f.subprocess, "Popen", lambda *a, **k: pytest.fail("不该启动"))
     with pytest.raises(f.FigmaError, match="没有取稿程序"):
+        f.Figma("KEY1", tmp_path).__enter__()
+
+
+@pytest.mark.parametrize("working, said", [({"ok": True}, "另一个取稿"), (None, "没关掉")])
+def test_busy_port_says_how_to_free_it(tmp_path, monkeypatch, working, said):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "figma-cdp-bridge.exe").write_bytes(b"")
+    monkeypatch.setattr(f, "get", lambda url, timeout=3: working if f.BRIDGE in url else {"Browser": "Chrome"})
+    monkeypatch.setattr(f, "owner", lambda port: "42")
+    clock = iter(range(0, 10000, 5))
+    monkeypatch.setattr(f.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(f.time, "sleep", lambda _: None)
+    monkeypatch.setattr(f.subprocess, "Popen", lambda *a, **k: pytest.fail("不该启动"))
+    with pytest.raises(f.FigmaError, match=f"{said}.*taskkill /PID 42"):
         f.Figma("KEY1", tmp_path).__enter__()
 
 

@@ -6,7 +6,7 @@
 
 ## 生成
 
-1. **导出画板图**：`python "<skill>/scripts/ux_accept.py" images --root "<项目>" --link "<链接>" --page PC`。有缓存就不重取，`--refresh` 后稿子有修改才重新导出。
+1. **导出画板图**：`python "<skill>/scripts/ux_accept.py" images --root "<项目>" --link "<链接>" --page PC`。有缓存就不重取，`--refresh` 后只重导改过的画板。
 2. **逐张看图**，不能只看拆出来的文字：规则表、提示文字常画在贴图里，配图和文字也常有出入。
 3. **写条目**：`<项目>/.mhxy-workspace/figma/<文件 key>/验收-<页>.json`，字段见下。**只根据稿子写，不看代码**：先看实现容易顺着现有做法写，漏做的就查不出来。
 4. **核对并生成**：`python "<skill>/scripts/ux_accept.py" build --root "<项目>" --link "<链接>" --page PC`。按 `problems` 改到通过，再加 `--lock` 锁定预期。

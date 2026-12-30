@@ -35,8 +35,9 @@ def work(tmp_path):
 
 def test_lists_only_items_of_changed_ui_until_done(work):
     write, _, _, check = work
-    first = check()
-    assert not first["retest"] and "第一次记录" in first["notes"][0]
+    assert check(save=False)["first"]
+    first = check()  # 只查不记，这次仍是第一次
+    assert first["first"] and not check()["first"] and not first["retest"] and "第一次记录" in first["notes"][0]
     write("Dialog_Shop", ("Image", "Title", {"Msg": 1, "X": 50}))
     assert not check()["retest"]  # 只挪位置
     write("Dialog_Shop", ("Image", "Title", {}))
@@ -113,3 +114,19 @@ def test_child_panel_uses_code_of_its_parent():
     codes = r.ux_prefab.users(datas, {"1x_Dialog_Shop_UI.mhprefab": ["code"]})
     assert codes == {names[0]: ["code"], names[1]: ["code"], names[2]: []}
     assert r.ux_prefab.users(datas, {names[0]: ["code"]}, [(names[0], names[2])])[names[2]] == ["code"]
+
+
+def test_loaders_rereads_only_changed_files(tmp_path, monkeypatch):
+    p, code = r.ux_prefab, tmp_path / "westworld/a/shop.py"
+    code.parent.mkdir(parents=True)
+    (tmp_path / p.workspace.DIRECTORY).mkdir()
+    code.write_text("x = '1x_A.mhprefab'", encoding="utf-8")
+    (code.parent / "big.py").write_text("pass", encoding="utf-8")
+    assert p.loaders(tmp_path, ["M1x_A.mhprefab"]) == {"1x_A.mhprefab": ["x = '1x_A.mhprefab'"]}
+    read, real = [], Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: read.append(self.name) or real(self))
+    assert p.loaders(tmp_path, ["1x_B.mhprefab"]) == {} and read == []
+    code.write_text("x = '1x_B.mhprefab'  # 改了", encoding="utf-8")
+    assert list(p.loaders(tmp_path, ["1x_B.mhprefab"])) == ["1x_B.mhprefab"] and read == ["shop.py"]
+    code.unlink()
+    assert p.loaders(tmp_path, ["1x_B.mhprefab"]) == {}

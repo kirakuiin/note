@@ -16,14 +16,25 @@ BLOCK = ("不通过", "未验")
 TELL = ("没验到", "待确认")
 
 
-def pages(root):
-    """登记过的页：[(稿子目录, 页, 工程目录)]。"""
-    found = []
+def pages(root, issue=None):
+    """登记过的页：(要查的, 别的需求的)，每项 (稿子目录, 页, 工程目录, 总单号)。没写 issue 的都要查。"""
+    mine, others = [], []
     for path in sorted((Path(root) / workspace.DIRECTORY / "figma").glob("*/样式-*.json")):
-        folder = json.loads(path.read_text(encoding="utf-8-sig")).get("dir")
+        try:
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
+            folder = config.get("dir")
+        except (OSError, ValueError, AttributeError):
+            raise ux.UxError(f"{path} 读不出来") from None
         if folder:
-            found.append((path.parent, path.stem.removeprefix("样式-"), Path(folder)))
-    return found
+            own = str(config.get("issue") or "")
+            (others if issue and own and own != str(issue) else mine).append((path.parent, path.stem.removeprefix("样式-"), Path(folder), own))
+    return mine, others
+
+
+def elsewhere(root, issue):
+    """只属于别的需求的界面工程。"""
+    mine, others = pages(root, issue)
+    return {p[2] for p in others} - {p[2] for p in mine}
 
 
 def stale(folder, local):
@@ -57,10 +68,11 @@ def accepted(folder, page):
     return said(BLOCK), said(TELL)
 
 
-def gate(root, folders=()):
-    """返回 (问题, 说明)；有问题就不能提测。查不了的也算问题。"""
+def gate(root, folders=(), issue=None):
+    """返回 (问题, 说明)；有问题就不能提测。查不了的也算问题。issue 是这次提测的总单号。"""
     root, problems, notes = Path(root).resolve(), [], []
-    listed = pages(root)
+    listed, others = pages(root, issue)
+    notes += [f"{page} 页属于总单 {own}，这次没查（{folder.name}）" for _, page, folder, own in others]
 
     def attempt(what, run):
         try:
@@ -77,9 +89,13 @@ def gate(root, folders=()):
             problems += [f"{folder.name}：{n}" for n in got["notes"] if "没提交" in n]
         if old := attempt(f"{folder.name} 的本地 _test", lambda f=folder: stale(f, root.parent / "_test")):
             problems.append(f"本地 _test 和 {folder.name} 不一样，更新后再进游戏看一遍：{short(old)}")
-    for folder, page, _ in listed:
-        if got := attempt(f"{page} 的重验", lambda f=folder, p=page: ux_retest.check(f, p, root)):
+    for folder, page, *_ in listed:
+        if got := attempt(f"{page} 的重验", lambda f=folder, p=page: ux_retest.check(f, p, root, save=False)):
             problems += [f"{page} {t}" for t in ux_retest.told(got)]
+            if got["first"]:
+                problems.append(f"{page} 没有验收时的界面记录，不知道验收后改没改过：运行 ux_retest.py --page {page} --from <验收时的工程版本>")
+            else:
+                notes += [f"{page} {n}" for n in got["notes"]]
         if got := attempt(f"{page} 的验收表", lambda f=folder, p=page: accepted(f, p)):
             problems, notes = problems + got[0], notes + got[1]
     return problems, notes

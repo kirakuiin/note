@@ -238,6 +238,14 @@ def test_download_takes_only_missing(tmp_path, monkeypatch):
     pictures.download(items("gone"))
     pictures.download(items("gone"))  # 稿子里没有的不反复开浏览器
     assert len(calls) == 3 and "1 张" in pictures.unsure
+    again = s.Pictures("KEY1", tmp_path, "PC", tmp_path / "项目", {}, [])
+    again.close()
+    again.core, again.unsure = object(), ""
+    again.download(items("gone"))  # 下次运行也记得，但照样提示
+    assert len(calls) == 3 and "1 张" in again.unsure
+    (tmp_path / "file.json").write_text("{}", encoding="utf-8")  # 稿子重新取过：再找一遍
+    again.download(items("gone"))
+    assert len(calls) == 4
     broken.append(True)
     pictures.download(items("r3"))
     assert len(warnings) == before + 2 and "没有登录" in warnings[-1] and pictures.failed

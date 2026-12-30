@@ -1,6 +1,6 @@
 # 拆 UX 交互稿
 
-拿到 Figma 交互稿链接后，先用脚本拆出界面清单、复用来源和 PC／HT 对照，再讨论怎么做。不要用 Figma MCP 或逐个节点请求来读整份稿子：次数有限额，也费 token。脚本从用户登录过的浏览器里取，不用令牌：自动开关，约占 2 GB 内存。
+拿到 Figma 交互稿链接后，先用脚本拆出界面清单、复用来源和 PC／HT 对照，再讨论怎么做。不要用 Figma MCP 或逐个节点请求来读整份稿子：次数有限额，也费 token。脚本从用户登录过的浏览器里取，不用令牌：自动开关，约占 2 GB 内存。走的是网页内部接口，Figma 改版会失效，也可能限制账号，不要反复取。取稿程序是 `~/.mhxy-workspace/bin/figma-cdp-bridge.exe`；换电脑时从同目录的 `figma-cdp-bridge-src`（来自 mhprefab-cli）用 `cargo build --release --locked` 编译。
 
 ## 流程
 

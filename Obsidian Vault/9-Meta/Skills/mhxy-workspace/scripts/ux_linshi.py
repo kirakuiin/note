@@ -68,10 +68,10 @@ def leftovers(folder, keep=()):
                   for p in d.rglob("*") if p.is_file() and re.sub(r"^.*?wzife(_ht)?/|\.\w+$", "", p.relative_to(folder).as_posix()) not in names)
 
 
-def gate(root, folders=()):
-    """提测前：登记过的界面工程和项目 _test 里的同名界面都不能有临时图，工程里也不能留着临时图文件，只放行 keep。返回 (问题, 说明)。"""
+def gate(root, folders=(), skip=()):
+    """提测前：登记过的界面工程和项目 _test 里的同名界面都不能有临时图，工程里也不能留着临时图文件，只放行 keep。skip 是别的需求的工程。返回 (问题, 说明)。"""
     root = Path(root).resolve()
-    folders = list(dict.fromkeys([*map(Path, folders), *registered(root)]))
+    folders = list(dict.fromkeys([*map(Path, folders), *(f for f in registered(root) if f not in skip)]))
     if not folders:
         return [], ["没有登记界面工程，没查临时图；这次改了界面的，加 --ui <界面工程目录>"]
     problems, keep = [], prefab.linshi_keep(root)

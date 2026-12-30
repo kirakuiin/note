@@ -57,6 +57,23 @@ def wait(check, seconds, message, step=0.5):
     raise FigmaError(message)
 
 
+def owner(port):
+    """占着本机端口的进程编号；查不到返回空。"""
+    try:
+        listing = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=20).stdout.decode("ascii", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return next((line.split()[-1] for line in listing.splitlines() if f"127.0.0.1:{port} " in line and "LISTENING" in line), "")
+
+
+def busy(working):
+    pid = owner(CHROME_PORT)
+    how = f"taskkill /PID {pid}" if pid else "在任务管理器里关"
+    if working:
+        return f"另一个取稿一直没结束，稍后再试；确认没有在取稿时关掉它的浏览器：{how}"
+    return f"上次取稿的浏览器没关掉，占着端口 {CHROME_PORT}；确认没有在取稿后关掉再试：{how}"
+
+
 class Figma:
     """with Figma(文件 key, ~/.mhxy-workspace) as figma: figma.fills([...])"""
 
@@ -67,7 +84,10 @@ class Figma:
         exe = self.home / "bin" / "figma-cdp-bridge.exe"
         if not exe.is_file():
             raise FigmaError(f"没有取稿程序 {exe}：用 figma-cdp-bridge 源码 cargo build --release 后放到这里")
-        wait(lambda: not get(f"{CHROME}/json/version", 1), 120, "另一个取稿还没结束，稍后再试", 2)
+        free = lambda: not get(f"{CHROME}/json/version", 1)  # noqa: E731
+        if not free():
+            working = get(f"{BRIDGE}/status", 1)  # 取稿程序还在，是真有别的取稿；不在就只是浏览器没关掉
+            wait(free, 300 if working else 15, busy(working), 2)
         # 后几个开关让窗口被挡住时照常加载，否则取图会一直等
         args = [f"--remote-debugging-port={CHROME_PORT}", "--remote-debugging-address=127.0.0.1",
                 f"--user-data-dir={self.home / 'figma-chrome'}", "--no-first-run", "--no-default-browser-check",
@@ -131,14 +151,13 @@ class Figma:
                 "lastModified": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     def boards(self, ids, scale):
-        """{画板编号: PNG}；一张一张导，画板很大。"""
-        found = {}
+        """逐个给出 (画板编号, PNG)；画板很大，一张一张导。先加载全部页：界面引用的组件在别的页时，没加载就导会缺一块，也不报错。"""
+        self.load_pages()
         for board in ids:
             data = self.post("/export", {"node_ids": [board], "scale": scale})
             if board not in (data.get("images") or {}):
                 raise FigmaError(f"没有导出画板 {board}")
-            found[board] = base64.b64decode(data["images"][board])
-        return found
+            yield board, base64.b64decode(data["images"][board])
 
     def fills(self, refs):
         """{图片编号: 原图}；稿子里已经没有的图不在结果里。"""

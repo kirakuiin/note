@@ -64,26 +64,60 @@ def select_page(data, name):
     return boards, nodes
 
 
+EXPORTED = "pictures.json"  # 每张画板图对应的画板指纹
+
+
 def picture_path(folder, board_id):
     return folder / f"{board_id.replace(':', '-')}@2x.png"
 
 
+def digest(data, board_id):
+    """画板内容的指纹：位置按画板左上角算，别的画板变长把它往下挤不算改过。"""
+    board = next((c for p in data["document"]["children"] for l in p.get("children", []) for c in l.get("children", []) if c["id"] == board_id), None)
+    if board is None:
+        return None
+    origin = board.get("absoluteBoundingBox") or {}
+
+    def same(value, key=""):
+        if isinstance(value, dict):
+            moved = origin if key in ("absoluteBoundingBox", "absoluteRenderBounds") else {}
+            return {k: same(v - (moved.get(k) or 0) if k in ("x", "y") and moved and v is not None else v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [same(v) for v in value]
+        return round(value, 1) + 0.0 if isinstance(value, float) or type(value) is int else value
+    return hashlib.sha1(json.dumps(same(board), sort_keys=True).encode()).hexdigest()
+
+
+def exported(folder):
+    """{画板: 导出那张图时的指纹}。"""
+    try:
+        return json.loads((folder / EXPORTED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def has_picture(folder, board_id, data):
-    """有图，而且是稿子最后一次修改之后导出的。"""
+    """有图，而且导出以后这个画板没改过。没记指纹的旧图看是不是稿子最后一次修改之后导出的。"""
     path = picture_path(folder, board_id)
+    if not path.is_file():
+        return False
+    if mark := exported(folder).get(board_id):
+        return mark == digest(data, board_id)
     try:
         modified = datetime.fromisoformat(data["lastModified"].replace("Z", "+00:00")).timestamp()
     except (KeyError, ValueError):
         modified = (folder / "file.json").stat().st_mtime
-    return path.is_file() and path.stat().st_mtime >= modified
+    return path.stat().st_mtime >= modified
 
 
-def export_images(key, ids, folder):
-    """导出全部缺少的画板图；失败即停。"""
+def export_images(key, ids, folder, data):
+    """导出缺少的画板图，导一张存一张；失败即停，已经导出的留着。"""
     try:
         with ux_figma.Figma(key, folder.parent.parent) as figma:
-            for board_id, data in figma.boards(ids, SCALE).items():
-                workspace.atomic_write(picture_path(folder, board_id), data)
+            for board_id, picture in figma.boards(ids, SCALE):
+                workspace.atomic_write(picture_path(folder, board_id), picture)
+                marks = {**exported(folder), board_id: digest(data, board_id)}
+                workspace.atomic_write(folder / EXPORTED, json.dumps(marks).encode("utf-8"))
     except ux_figma.FigmaError as error:
         raise ux.UxError(f"导图失败：{error}") from None
 
@@ -313,7 +347,7 @@ def run(args):
     if args.action == "images":
         missing = [b for b in boards if not has_picture(cache, b, data)]
         if missing:
-            export_images(key, missing, cache)
+            export_images(key, missing, cache, data)
         return {"requested_figma": bool(missing), "images": {ux.names(b): str(picture_path(cache, i)) for i, b in boards.items()}}
     source = folder / f"验收-{page}.json"
     if not source.is_file():
