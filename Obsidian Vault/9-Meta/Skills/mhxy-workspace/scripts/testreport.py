@@ -9,6 +9,7 @@
 退出码：0 成功；1 失败。
 """
 import argparse
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import re
@@ -30,6 +31,8 @@ SERVER_PLACEHOLDER = "由服务端填写"  # 服务端负责的必填覆盖率�
 SERVER_FIELDS = ("testPort", "axName", "axCrossServer", "coverPath", "MOScoverPath", "selfTest",
                  "htEngineVer", "at_content", "pro_content")
 JSON_LIST_FIELDS = ("svrCoder", "cliCoder", "dutyDesign", "dutyQA")
+UI_CONFIRM_BIT = 1 << 5  # selfTest 中“UI验收确认通知”选“通知人员”的标志位；其余位是双方的自测情况，保持原值。
+HT_TEST_DELAY = timedelta(days=7)  # 互通版提测时间默认为填写当天之后一周（用户 2026-12-30 定）。
 # “测试需特别注意”允许的排版标签；其他标签多半是生成内容时混入的残留，保存前必须清掉。
 # 与 references/test-request.md「流程」第 3 步列出的标签一致，修改时两处同步。
 ATTENTION_TAGS = {"p", "br", "ul", "ol", "li", "strong", "b", "em", "i", "span", "font"}
@@ -92,6 +95,18 @@ class Client:
             raise TestReportError(f"读不到提测单 {request_id}，ID 可能有误或接口已变化")
         return value
 
+    def ui_people(self):
+        """读取表单页可选的 UI／GUI 人员：{"UI": {账号: 姓名}, "GUI": {账号: 姓名}}。"""
+        html, people = self._read("/testreport/testRequest"), {}
+        for role, control in (("UI", "selected_uis"), ("GUI", "selected_guis")):
+            block = re.search(rf"""<select[^>]*id=["']{control}["'][^>]*>(.*?)</select>""", html, re.S)
+            options = re.findall(r"""<option[^>]*value=["']([^"']+)["'][^>]*>([^<]*)""", block[1]) if block else []
+            if not options:
+                raise TestReportError(f"读不到可选的 {role} 人员，提测页面可能已变化")
+            # 显示名带拼音首字母，如“W翁泽华”。
+            people[role] = {account: re.sub(r"^[A-Z](?=[^\x00-\x7f])", "", name.strip()) for account, name in options}
+        return people
+
     def save(self, fields):
         """保存提测单，返回提测单 ID。"""
         request_id = self._read("/testreport/saveTestRequest", data=urlencode(fields).encode()).strip().strip('"')
@@ -113,6 +128,55 @@ def refreshed_fields(info):
     if pycover.get("url"):
         fields["MOScoverPath" if pycover.get("tag") == "mhxy" else "CLIcoverPath"] = pycover["url"]
     return fields
+
+
+def match_people(people, names):
+    """按姓名、账号或邮箱在页面名单中找人。
+
+    Returns:
+        ({"UI": [账号], "GUI": [账号]}, 没找到的, 同名多账号的说明)。
+    """
+    found, missing, ambiguous = {role: [] for role in people}, [], []
+    for name in names:
+        account = name.strip().split("@")[0].lower()
+        hits = [(role, key) for role, options in people.items() for key, label in options.items()
+                if key.lower() == account or label == name.strip()]
+        if not hits:
+            missing.append(name)
+        elif len({key for _, key in hits}) > 1:
+            ambiguous.append(f"{name}（{'、'.join(dict.fromkeys(key for _, key in hits))}）")
+        else:
+            for role, key in hits:
+                if key not in found[role]:
+                    found[role].append(key)
+    return found, missing, ambiguous
+
+
+def ui_confirm_fields(existing, people=None, no_confirm=False, ht_date=None, template=None, patch=""):
+    """组装“UI验收确认通知”的字段；没指定时沿用已有提测单。
+
+    Args:
+        existing: 已有提测单的字段，新建时为 None。
+        people: match_people 找到的人员；None 表示没有指定。
+        no_confirm: 用户确认无需 UI 验收。
+        ht_date: 互通版提测时间；为空时沿用原值，没有原值时为 HT_TEST_DELAY 之后。
+        template: UI 验收指令模板；为空时沿用原值，没有原值时用打包模板名。
+        patch: 打包模板名。
+
+    Returns:
+        (字段, 是否已确定)。未确定时按“无需UI确认”预览，但不能保存。
+    """
+    base = existing or {}
+    ui, gui = ((people["UI"], people["GUI"]) if people else ([], []) if no_confirm
+               else (base.get("dutyUI") or [], base.get("dutyGUI") or []))
+    notify = bool(ui or gui)
+    flags = int(base.get("selfTest") or 0) & ~UI_CONFIRM_BIT
+    return {
+        "dutyUI": json.dumps(ui, ensure_ascii=False), "dutyGUI": json.dumps(gui, ensure_ascii=False),
+        "htTestDate": (ht_date or base.get("htTestDate") or (date.today() + HT_TEST_DELAY).isoformat()) if notify else "",
+        "uiTemplate": (template or base.get("uiTemplate") or patch) if notify else "",
+        "selfTest": str(flags | UI_CONFIRM_BIT if notify else flags),
+    }, notify or no_confirm
 
 
 def merge_attention(current, attention, replace=False):
@@ -249,7 +313,12 @@ def prepare(client, issue_id):
             existing.append({"testRequestID": row["testRequestID"], "link": preview_link(row["testRequestID"]),
                              "patch": record.get("patch", ""), "CLIcoverPath": record.get("CLIcoverPath", ""),
                              "sendTime": record.get("sendTime", "")})
-    return {"input_issue": str(issue_id), "redmineId": root, "refreshed": refreshed_fields(info),
+    candidates = {"UI": {}, "GUI": {}, "unmatched": []}
+    if info.get("ui"):  # 总单下各设计单的负责人；不在页面名单里的（如 UX）只列出来。
+        people = client.ui_people()
+        found, missing, _ = match_people(people, info["ui"])
+        candidates = {**{role: {key: people[role][key] for key in keys} for role, keys in found.items()}, "unmatched": missing}
+    return {"input_issue": str(issue_id), "redmineId": root, "ui_candidates": candidates, "refreshed": refreshed_fields(info),
             "output_type": info.get("output_type", ""), "version": info.get("version", ""), "existing": existing}
 
 
@@ -285,6 +354,10 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="save：确认后实际保存")
     parser.add_argument("--root", type=Path, help="save：项目目录，用来查界面的临时图、同步、重验和验收结论；有问题就不能保存")
     parser.add_argument("--ui", nargs="*", default=[], help="save：没在 样式-<页>.json 登记过的界面工程目录")
+    parser.add_argument("--ui-person", action="append", default=[], help="save：要通知验收的 UI／GUI 人员，姓名、账号或邮箱，可重复")
+    parser.add_argument("--no-ui-confirm", action="store_true", help="save：用户确认无需 UI 验收")
+    parser.add_argument("--ht-test-date", help="save：互通版提测时间 YYYY-MM-DD；默认一周后")
+    parser.add_argument("--ui-template", help="save：UI 验收指令模板；默认用打包模板名")
     parser.add_argument("--global-config", "--config", dest="config", type=Path, default=Path.home() / ".mhxy-workspace/config.json")
     args = parser.parse_args(argv)
     try:
@@ -297,6 +370,13 @@ def main(argv=None):
                 raise TestReportError("save 需要 --redmine-id（纯数字总单号）")
             if args.test_request_id is not None and not re.fullmatch(r"\d+", args.test_request_id):
                 raise TestReportError("--test-request-id 必须是纯数字")
+            if args.ui_person and args.no_ui_confirm:
+                raise TestReportError("--ui-person 和 --no-ui-confirm 只能选一个")
+            if args.ht_test_date:
+                try:
+                    args.ht_test_date = date.fromisoformat(args.ht_test_date).isoformat()
+                except ValueError:
+                    raise TestReportError("--ht-test-date 要写成 YYYY-MM-DD") from None
             attention = read_text(args.attention_file).strip() if args.attention_file else ""
             if not args.root or not args.root.is_dir():
                 raise TestReportError("save 需要 --root（项目目录），用来检查界面")
@@ -311,11 +391,22 @@ def main(argv=None):
                                   args.patch, args.cli_cover, attention, args.replace_attention)
             if args.test_request_id:
                 fields["testRequestID"] = args.test_request_id
+            people = None
+            if args.ui_person:
+                people, missing, ambiguous = match_people(client.ui_people(), args.ui_person)
+                if missing or ambiguous:
+                    raise TestReportError("UI／GUI 人员对不上，未保存：" + "；".join(
+                        [f"名单里没有 {name}" for name in missing] + [f"{name} 有多个账号，请指定账号" for name in ambiguous]))
+            ui_fields, ui_decided = ui_confirm_fields(existing, people, args.no_ui_confirm, args.ht_test_date,
+                                                      args.ui_template, fields["patch"])
+            fields.update(ui_fields)
             issues = attention_issues(attention)  # 只检查客户端内容；服务端内容原样保留。
             replaced = merge_attention((existing or {}).get("attition"), attention, args.replace_attention)[1]
             result = {"applied": args.apply, "mode": "更新" if args.test_request_id else "新建", "fields": fields,
                       "attention_issues": issues, "attention_replaced": replaced,
-                      "linshi": pending, "ui": unready, "notes": linshi_notes + ui_notes}
+                      "ui_confirm_decided": ui_decided, "linshi": pending, "ui": unready, "notes": linshi_notes + ui_notes}
+            if args.apply and not ui_decided:
+                raise TestReportError("还没确定要不要 UI 验收，未保存：先问用户，再传 --ui-person 或 --no-ui-confirm")
             if args.apply and pending:
                 raise TestReportError("界面还有 linshi 临时图，未保存：" + "；".join(pending))
             if args.apply and unready:

@@ -149,7 +149,7 @@ class TestReportTests(unittest.TestCase):
         client.get_request.return_value = {**EXISTING, "attition": f"{server}\n{t.CLIENT_HEADING}\n<p>旧</p>"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "attention.html"
-            argv = ["save", "--root", directory, "--redmine-id", "838743", "--test-request-id", "1790135449544", "--attention-file", str(path), "--apply"]
+            argv = ["save", "--root", directory, "--redmine-id", "838743", "--test-request-id", "1790135449544", "--attention-file", str(path), "--no-ui-confirm", "--apply"]
             path.write_text("<p>新</p>", encoding="utf-8")
             code, result, _, _ = self.run_main(argv, client)
             self.assertEqual((code, result["attention_replaced"], result["attention_issues"]), (0, "<p>旧</p>", []))
@@ -165,6 +165,66 @@ class TestReportTests(unittest.TestCase):
             path.write_text("<div>新</div>", encoding="utf-8")
             self.assertEqual(self.run_main(argv, client)[0], 1)
             client.save.assert_not_called()
+
+    FORM = ("""<select id="selected_uis" class="x"><option value='gzwzh'>W翁泽华</option></select>"""
+            """<select id="selected_guis"><option value='wb.qiu01'>Q丘望文</option><option value='wb.qiu'>Q丘望文</option>"""
+            """<option value='wb.chenxinyu05'>C陈心宇</option></select>""")
+
+    def ui_client(self, info=INFO):
+        """人员名单来自 FORM 的客户端 mock。"""
+        api = t.Client(MagicMock())
+        api._read = MagicMock(return_value=self.FORM)
+        client = MagicMock()
+        client.ui_people.side_effect = api.ui_people
+        client.redmine_info.return_value = info
+        client.save.return_value = "1790135449544"
+        return client
+
+    def test_ui_people_match_by_name_account_or_email(self):
+        people = self.ui_client().ui_people()
+        self.assertEqual(people["UI"], {"gzwzh": "翁泽华"})
+        found, missing, ambiguous = t.match_people(people, ["翁泽华", "GZWZH@corp.netease.com", "wb.chenxinyu05@mesg.corp.netease.com", "没有", "丘望文"])
+        self.assertEqual((found, missing), ({"UI": ["gzwzh"], "GUI": ["wb.chenxinyu05"]}, ["没有"]))
+        self.assertIn("wb.qiu01、wb.qiu", ambiguous[0])
+        api = t.Client(MagicMock())
+        api._read = MagicMock(return_value="<html></html>")
+        with self.assertRaises(t.TestReportError):
+            api.ui_people()
+
+    def test_prepare_lists_ui_candidates(self):
+        client = self.ui_client({**INFO, "ui": ["ux@corp.netease.com", "gzwzh@corp.netease.com"]})
+        client.my_requests.return_value = []
+        self.assertEqual(t.prepare(client, "838745")["ui_candidates"],
+                         {"UI": {"gzwzh": "翁泽华"}, "GUI": {}, "unmatched": ["ux@corp.netease.com"]})
+
+    def test_ui_confirm_fields(self):
+        people = {"UI": ["gzwzh"], "GUI": []}
+        fields, decided = t.ui_confirm_fields(EXISTING, people, patch="模板")
+        self.assertTrue(decided)
+        self.assertEqual((fields["dutyUI"], fields["selfTest"], fields["uiTemplate"]), ('["gzwzh"]', "48", "模板"))
+        self.assertEqual(fields["htTestDate"], (t.date.today() + t.HT_TEST_DELAY).isoformat())
+        # 再次更新时没指定就保留页面上已填的内容；改为无需验收时一并清空，其余自测位不变。
+        filled = {**EXISTING, "selfTest": "48", "dutyUI": ["gzwzh"], "dutyGUI": "", "htTestDate": "2027-01-06", "uiTemplate": "指令"}
+        fields, decided = t.ui_confirm_fields(filled, patch="模板")
+        self.assertEqual((decided, fields["dutyUI"], fields["selfTest"], fields["htTestDate"], fields["uiTemplate"]),
+                         (True, '["gzwzh"]', "48", "2027-01-06", "指令"))
+        fields, decided = t.ui_confirm_fields(filled, no_confirm=True, patch="模板")
+        self.assertEqual((decided, fields["dutyUI"], fields["selfTest"], fields["htTestDate"], fields["uiTemplate"]), (True, "[]", "16", "", ""))
+        self.assertFalse(t.ui_confirm_fields(None, patch="模板")[1])
+
+    def test_save_requires_ui_decision(self):
+        client = self.ui_client()
+        client.get_request.return_value = EXISTING
+        argv = ["save", "--root", tempfile.gettempdir(), "--redmine-id", "838743", "--test-request-id", "1790135449544"]
+        self.assertFalse(self.run_main(argv, client)[1]["ui_confirm_decided"])
+        for extra, message in (([], "--ui-person"), (["--ui-person", "没有"], "没有"), (["--ui-person", "丘望文"], "多个账号"),
+                               (["--ui-person", "翁泽华", "--no-ui-confirm"], "只能选一个"),
+                               (["--ui-person", "翁泽华", "--ht-test-date", "1月6日"], "YYYY-MM-DD")):
+            self.assertIn(message, self.run_main([*argv, *extra, "--apply"], client)[2]["error"])
+        client.save.assert_not_called()
+        self.assertEqual(self.run_main([*argv, "--ui-person", "翁泽华", "--ht-test-date", "2027-01-06", "--apply"], client)[0], 0)
+        saved = client.save.call_args.args[0]
+        self.assertEqual((saved["dutyUI"], saved["htTestDate"], saved["uiTemplate"]), ('["gzwzh"]', "2027-01-06", "旧模板"))
 
     def test_attention_html_check(self):
         self.assertEqual(t.attention_issues("<p>回归慧根<br/>测一下<strong>蓝耗</strong></p><ul><li>a</li></ul>"), [])
