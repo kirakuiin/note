@@ -2,6 +2,9 @@
 import io
 import json
 from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -164,6 +167,72 @@ class ConvertTests(unittest.TestCase):
         other = self.task / "c.png"
         other.write_bytes(PNG)
         self.assertIn("不是可转换", d.convert(other, self.task / "o", None, self.task)["note"])
+
+
+    def test_struck_text_is_marked(self):
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        stream = io.BytesIO(xlsx_bytes())
+        with zipfile.ZipFile(stream) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        files["xl/styles.xml"] = (f'<styleSheet {ns}><fonts><font/><font><strike/></font><font><strike val="0"/></font></fonts>'
+                                  '<cellXfs><xf fontId="0"/><xf fontId="1"/><xf fontId="2"/></cellXfs></styleSheet>').encode()
+        files["xl/sharedStrings.xml"] = (f'<sst {ns}><si><t>整格划掉 </t></si><si><r><t>保留</t></r><r><rPr><strike/></rPr><t>划</t></r>'
+                                         '<r><rPr><strike/></rPr><t>掉</t></r><r><rPr/><t>还在</t></r></si></sst>').encode()
+        files["xl/worksheets/sheet1.xml"] = (f'<worksheet {ns}><sheetData><row r="1"><c r="A1" s="1" t="s"><v>0</v></c>'
+                                             '<c r="B1" t="s"><v>1</v></c><c r="C1" s="1"><v>42</v></c><c r="D1" s="2"><v>7</v></c>'
+                                             '</row></sheetData></worksheet>').encode()
+        source = self.task / "a.xlsx"
+        with zipfile.ZipFile(source, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        d.convert(source, self.task / "o", None, self.task)
+        text = (self.task / "o" / "a.xlsx.md").read_text(encoding="utf-8")
+        self.assertIn("| 1 | ~~整格划掉~~ | 保留~~划掉~~还在 | ~~42~~ | 7 |", text)
+        self.assertIn("已作废", text)
+
+
+@unittest.skipUnless(shutil.which("svnadmin") and shutil.which("svn"), "需要 svn 和 svnadmin")
+class RecoverTests(unittest.TestCase):
+    """用本机临时仓库造出“更新停在一半”的真实状态。"""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="task-docs-svn-", ignore_cleanup_errors=True)
+        root = Path(self.temporary.name).resolve()
+        subprocess.run(["svnadmin", "create", str(root / "repo")], check=True)
+        url = (root / "repo").as_uri()
+        self.wc, other = root / "wc", root / "other"
+        d.svn(root, "checkout", url, "other")
+        (other / "表 格.txt").write_text("old", encoding="utf-8")
+        d.svn(other, "add", "表 格.txt")
+        d.svn(other, "commit", "-m", "1")
+        d.svn(root, "checkout", url, "wc")
+        (other / "表 格.txt").write_text("new!", encoding="utf-8")
+        d.svn(other, "commit", "-m", "2")
+        self.file = self.wc / "表 格.txt"
+        d.svn(self.wc, "update")
+        # 退回“数据库已是新版、磁盘还是旧版、安装步骤没做”的状态。
+        self.file.write_text("old", encoding="utf-8")
+        db = sqlite3.connect(self.wc / ".svn" / "wc.db")
+        name = "表 格.txt".encode("utf-8")
+        db.execute("INSERT INTO work_queue (work) VALUES (?)", (b"(file-install %d %s 1 0 1 1)" % (len(name), name),))
+        db.execute("INSERT INTO wc_lock (wc_id, local_dir_relpath, locked_levels) VALUES (1, '', -1)")
+        db.commit()
+        db.close()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_interrupted_update_is_finished(self):
+        self.assertTrue(d.recover(self.wc))
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "new!")
+        d.ensure_clean(self.file)
+        self.assertFalse(d.recover(self.wc))
+
+    def test_user_changes_are_kept(self):
+        self.file.write_text("mine", encoding="utf-8")
+        with self.assertRaisesRegex(d.DocsError, "本地又有修改"):
+            d.recover(self.wc)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "mine")
 
 
 class FakeSvn:

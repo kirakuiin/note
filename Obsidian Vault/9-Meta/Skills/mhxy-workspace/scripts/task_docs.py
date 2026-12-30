@@ -16,6 +16,7 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import sqlite3
 import subprocess
 from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
@@ -36,6 +37,7 @@ SOURCE_HASH = re.compile(r"<!-- source-sha256: ([0-9a-f]{64}) -->")
 # 策划 xlsx 只把工作表名含这些词的转进 Markdown 版（客户端只关心玩法规则、UI 和美术需求）；
 # 数值、奖励、演算、成就、修改记录、思路等不转。原件仍完整检出。
 SHEET_RULE = re.compile(r"玩法|规则|UI|界面|美术|表现|交互", re.I)
+CONVERT_VERSION = "2"  # 转换方式变了就加一，旧的 Markdown 版会重新生成。
 # 设计文档所在的 SVN 主机；正文里其他链接不处理。
 SVN_URL = re.compile(r"(?:https?|svn)://svn[\w.-]*\.netease\.com/svn/[^\s<>()\"'\]\[|]+")
 TRAILING = ".,;:!?，。；：！？、）)"
@@ -198,6 +200,44 @@ def ensure_clean(path):
         raise DocsError(f"本地有修改，未更新：{path}")
 
 
+def interrupted(wc):
+    """上次更新是否停在一半（svn 留下了没做完的步骤或锁）。"""
+    path = wc / ".svn" / "wc.db"
+    if not path.is_file():
+        return False
+    try:
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            return any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in ("work_queue", "wc_lock"))
+        finally:
+            db.close()
+    except sqlite3.Error as error:
+        raise DocsError(f"读不了 SVN 状态：{error}") from None
+
+
+def recover(wc):
+    """上次更新被打断（常见原因是文件正被 Excel 打开）时续完，返回是否续过。
+
+    不续完的话 svn 会把旧文件当成本地修改，以后都更新不了。续完会覆盖文件，所以先确认
+    磁盘上的内容是 SVN 里有过的版本；不是就说明用户改过，不动。
+    """
+    if not interrupted(wc):
+        return False
+    for line in svn(wc, "status", "--ignore-externals", ".").splitlines():
+        if line[:1] in tuple("ACDR~"):
+            raise DocsError(f"上次更新没完成，本地又有修改，未更新：{wc}")
+        if line[:1] == "M":
+            path = wc / line[8:].strip()
+            digest = hashlib.sha1(path.read_bytes()).hexdigest() if path.is_file() else ""
+            if not (wc / ".svn" / "pristine" / digest[:2] / f"{digest}.svn-base").is_file():
+                raise DocsError(f"上次更新没完成，本地又有修改，未更新：{path}")
+    try:
+        svn(wc, "cleanup", ".", timeout=SVN_TIMEOUT)
+    except DocsError as error:
+        raise DocsError(f"上次更新没完成，这次也没能续完；文件可能正被 Excel 等程序打开，关掉后重试：{error}") from None
+    return True
+
+
 def encoded(url):
     """传给 svn 的 URL 一律百分号编码成 ASCII：直接传中文时 svn 可能按系统代码页误转，报路径不存在。"""
     return quote(url, safe=":/@!$&'()*+,;=~-._")
@@ -254,6 +294,7 @@ def sync_link(docs, url, used):
         svn(docs, "checkout", "--depth", "empty", encoded(parent_url), name, timeout=SVN_TIMEOUT)
     filename = posixpath.basename(url) if kind == "file" else None
     target = wc / filename if filename else wc
+    recovered = not fresh and recover(wc)
     if target.exists() and not fresh:
         ensure_clean(target)
     exists = (wc / filename).exists() if filename else not fresh
@@ -273,7 +314,7 @@ def sync_link(docs, url, used):
     revision = svn(wc, "info", "--show-item", "last-changed-revision", filename or ".")
     return {"url": url, "kind": kind, "name": posixpath.basename(url),
             "path": f"{DOCS}/{name}" + (f"/{filename}" if filename else ""),
-            "revision": revision, "updated": before is not None and before != revision, "files": files,
+            "revision": revision, "updated": recovered or (before is not None and before != revision), "files": files,
             "checkout": name,
             "skipped": [{"path": path, "size": size, "reason": reason, "url": f"{url}/{path}"}
                         for path, size, reason in skipped]}
@@ -328,7 +369,7 @@ def convert(path, out_dir, markitdown, task_dir):
     if suffix in MARKITDOWN_SUFFIXES and path.stat().st_size > CONVERT_LIMIT:
         return {"name": path.name, "note": f"超过 {CONVERT_LIMIT // MB} MB，未转换"}
     # 哈希含筛选规则版本：规则调整后旧的 Markdown 版会重新生成。
-    source = hashlib.sha256(path.read_bytes() + SHEET_RULE.pattern.encode("utf-8")).hexdigest()
+    source = hashlib.sha256(path.read_bytes() + (SHEET_RULE.pattern + CONVERT_VERSION).encode("utf-8")).hexdigest()
     result = {"name": path.name, "markdown": target.relative_to(task_dir).as_posix()}
     try:
         if suffix == ".xlsx":
@@ -342,9 +383,11 @@ def convert(path, out_dir, markitdown, task_dir):
     try:
         if suffix == ".xlsx":
             text, pictures = xlsx_markdown(path, images.name, set(result["sheets"]))
+            note = "> ~~这样划掉的文字~~：策划在原表里加了删除线，已作废，不当需求。\n\n" if "~~" in text else ""
             if result["dropped"]:
-                note = ("> 只转换了与客户端相关的工作表（玩法规则、UI、美术需求等）；"
+                note += ("> 只转换了与客户端相关的工作表（玩法规则、UI、美术需求等）；"
                         f"未转换：{'、'.join(result['dropped'])}，需要时看原件。\n\n")
+            if note:
                 text = text.replace("\n", "\n\n" + note, 1) if text.startswith("# ") else note + text
         else:
             text, pictures = run_markitdown(markitdown, path), {}
@@ -412,14 +455,58 @@ def column_name(index):
     return name
 
 
-def cell_text(cell, shared):
+def struck(font):
+    """字体设置里有没有删除线。"""
+    node = font.find("m:strike", NS) if font is not None else None
+    return node is not None and node.get("val", "1") not in ("0", "false")
+
+
+def struck_styles(archive, names):
+    """带删除线的单元格样式编号。"""
+    if "xl/styles.xml" not in names:
+        return set()
+    root = zip_xml(archive, "xl/styles.xml")
+    fonts = [struck(font) for font in root.findall("m:fonts/m:font", NS)]
+    return {str(index) for index, style in enumerate(root.findall("m:cellXfs/m:xf", NS))
+            if int(style.get("fontId", 0)) < len(fonts) and fonts[int(style.get("fontId", 0))]}
+
+
+def text_runs(item):
+    """一段文字拆成 [(文字, 是否划掉)]；没单独设字体的部分是 None，跟随单元格。"""
+    runs = [(node.text or "", None) for node in item.findall("m:t", NS)]
+    for run in item.findall("m:r", NS):
+        font = run.find("m:rPr", NS)
+        runs.append(("".join(node.text or "" for node in run.findall("m:t", NS)), None if font is None else struck(font)))
+    return runs
+
+
+def mark_struck(runs, cell_struck):
+    """拼成一段文字，划掉的部分写成 ~~文字~~。"""
+    merged = []
+    for text, strike in runs:
+        strike = cell_struck if strike is None else strike
+        if merged and merged[-1][1] == strike:
+            merged[-1][0] += text
+        else:
+            merged.append([text, strike])
+    return "".join(re.sub(r"^(\s*)(.*?)(\s*)$", r"\1~~\2~~\3", text, count=1, flags=re.S) if strike and text.strip() else text
+                   for text, strike in merged)
+
+
+def cell_text(cell, shared, struck_cells=frozenset()):
+    strike = cell.get("s", "0") in struck_cells
+    if cell.get("t") == "inlineStr":
+        return "".join(mark_struck(text_runs(node), strike) for node in cell.findall("m:is", NS))
+    if cell.get("t") == "s":
+        value = cell.find("m:v", NS)
+        return mark_struck(shared[int(value.text)], strike) if value is not None and value.text else ""
+    return mark_struck([(plain_value(cell), None)], strike)
+
+
+def plain_value(cell):
     kind = cell.get("t")
-    if kind == "inlineStr":
-        return "".join(node.text or "" for node in cell.iter(f"{{{NS['m']}}}t"))
     value = cell.find("m:v", NS)
     text = value.text if value is not None and value.text is not None else ""
-    if kind == "s" and text:
-        return shared[int(text)]
     if kind == "b":
         return "TRUE" if text == "1" else "FALSE"
     return text
@@ -455,7 +542,8 @@ def xlsx_markdown(path, images_dir, sheets=None):
         shared = []
         if "xl/sharedStrings.xml" in names:
             for item in zip_xml(archive, "xl/sharedStrings.xml").findall("m:si", NS):
-                shared.append("".join(node.text or "" for node in item.iter(f"{{{NS['m']}}}t")))
+                shared.append(text_runs(item))
+        struck_cells = struck_styles(archive, names)
         workbook = zip_xml(archive, "xl/workbook.xml")
         workbook_rels = rels(archive, "xl/workbook.xml")
         cell_images = wps_cell_images(archive, names)
@@ -475,7 +563,7 @@ def xlsx_markdown(path, images_dir, sheets=None):
                 row = int(re.search(r"\d+", ref)[0])
                 col = column_index(ref)
                 formula = cell.find("m:f", NS)
-                text = cell_text(cell, shared)
+                text = cell_text(cell, shared, struck_cells)
                 match = re.search(r'DISPIMG\("([^"]+)"', (formula.text or "") if formula is not None else "")
                 if match and match[1] in cell_images:
                     data, extension = cell_images[match[1]]
