@@ -57,6 +57,12 @@ def wait(check, seconds, message, step=0.5):
     raise FigmaError(message)
 
 
+def images(node):
+    """图层里用到的原图编号。"""
+    found = {p["imageRef"] for p in [*(node.get("fills") or []), *(node.get("strokes") or [])] if p.get("imageRef")}
+    return found.union(*(images(c) for c in node.get("children") or []))
+
+
 def owner(port):
     """占着本机端口的进程编号；查不到返回空。"""
     try:
@@ -98,8 +104,9 @@ class Figma:
         try:
             self.browser = subprocess.Popen([str(browser_path()), *args, f"https://www.figma.com/design/{self.key}/"], **quiet)
             wait(lambda: get(f"{CHROME}/json/version"), 40, "浏览器没有启动")
-            self.bridge = subprocess.Popen([str(exe), "serve", "--port", str(BRIDGE_PORT), "--browser-endpoint", CHROME, "--max-tabs", "1"],
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **quiet)
+            with open(exe.with_suffix(".log"), "wb") as log:  # 只留最近一次，取稿出错时看
+                self.bridge = subprocess.Popen([str(exe), "serve", "--port", str(BRIDGE_PORT), "--browser-endpoint", CHROME, "--max-tabs", "1"],
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             wait(lambda: get(f"{BRIDGE}/status"), 30, "取稿程序没有启动")
             wait(self.signed_in, 600 if self.show else 20, "没有登录 Figma：运行 ux_figma.py login --link <稿子链接>", 2)
             wait(self.opened, 60, "稿子没有打开：确认登录的账号能看这份稿子", 1)
@@ -139,8 +146,9 @@ class Figma:
     def load_pages(self):
         try:
             self.post("/nodes", {"node_id": NOWHERE, "depth": 0})
-        except FigmaError:
-            pass  # 本来就找不到，只为加载页面
+        except FigmaError as error:
+            if "not found" not in str(error).lower():  # 找不到是预期的，只为加载页面；别的错要报
+                raise
 
     def document(self):
         """整份稿子，结构同官方接口的 file.json。没有修改时间，用取稿时间代替。"""
@@ -151,9 +159,11 @@ class Figma:
                 "lastModified": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     def boards(self, ids, scale):
-        """逐个给出 (画板编号, PNG)；画板很大，一张一张导。先加载全部页：界面引用的组件在别的页时，没加载就导会缺一块，也不报错。"""
+        """逐个给出 (画板编号, PNG)；画板很大，一张一张导。先读一遍图层和原图：界面引用的组件没加载就导会缺一块，也不报错。"""
         self.load_pages()
         for board in ids:
+            layers = self.post("/nodes", {"node_id": board, "depth": -1}).get("document") or {}
+            self.fills(sorted(images(layers)))
             data = self.post("/export", {"node_ids": [board], "scale": scale})
             if board not in (data.get("images") or {}):
                 raise FigmaError(f"没有导出画板 {board}")

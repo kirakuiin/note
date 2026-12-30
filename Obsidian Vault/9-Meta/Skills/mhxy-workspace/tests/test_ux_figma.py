@@ -18,15 +18,16 @@ def figma(tmp_path, monkeypatch):
         calls.append((path, body))
         if body.get("node_id") == f.NOWHERE:
             loaded.append(True)
-            raise f.FigmaError("HTTP 404")
+            raise f.FigmaError("HTTP 502 Node not found")
         if path == "/fills":
             have = {"a", "b"} if loaded else {"a"}
             return {"images": {r: base64.b64encode(r.encode()).decode() for r in body["image_refs"] if r in have}}
         if path == "/export":
-            assert loaded  # 没加载全部页就导，图会缺一块
+            before = [(p, b.get("node_id") or b.get("image_refs")) for p, b in calls]
+            assert ("/nodes", body["node_ids"][0]) in before and ("/fills", ["a", "b"]) in before  # 没先读就导，图会缺一块
             return {"images": {"1:1": base64.b64encode(b"png").decode()}}
         assert loaded  # 没加载的页读出来是空的
-        return {"document": {"children": []}, "components": {"1": {}}, "component_sets": {"2": {}}, "file_name": "稿子", "node_digest": "d"}
+        return {"document": {"fills": [{"imageRef": "b"}], "children": [{"strokes": [{"imageRef": "a"}]}, {"fills": None}]}, "components": {"1": {}}, "component_sets": {"2": {}}, "file_name": "稿子", "node_digest": "d"}
     monkeypatch.setattr(item, "post", post)
     return item, calls
 
